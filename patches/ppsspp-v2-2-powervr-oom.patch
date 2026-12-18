@@ -1,0 +1,84 @@
+diff --git a/Common/GPU/OpenGL/GLRenderManager.cpp b/Common/GPU/OpenGL/GLRenderManager.cpp
+index 3d47921..9792073 100644
+--- a/Common/GPU/OpenGL/GLRenderManager.cpp
++++ b/Common/GPU/OpenGL/GLRenderManager.cpp
+@@ -439,6 +439,17 @@ bool GLRenderManager::Run(GLRRenderThreadTask &task) {
+ 		}
+ 		frameData.hasBegun = false;
+ 
++		// On low-RAM GLES2 devices (e.g. PowerVR SGX544 256MB), drivers keep a 1:1 host shadow copy
++		// alongside pinned device memory for each live texture. Flush evicted textures immediately
++		// after PRESENT (all draw steps of this frame have already been submitted to GL) instead of
++		// holding them in deleter_prev across another full inflight cycle (2-4 frames).
++		if (!frameData.deleter_prev.textures.empty()) {
++			for (auto texture : frameData.deleter_prev.textures) {
++				delete texture;
++			}
++			frameData.deleter_prev.textures.clear();
++		}
++
+ 		VLOG("  PULL: Frame %d.readyForFence = true", task.frame);
+ 
+ 		{
+diff --git a/GPU/Common/TextureCacheCommon.cpp b/GPU/Common/TextureCacheCommon.cpp
+index 4d4314b..99b68f2 100644
+--- a/GPU/Common/TextureCacheCommon.cpp
++++ b/GPU/Common/TextureCacheCommon.cpp
+@@ -54,12 +54,13 @@
+ #define TEXTURE_SECOND_KILL_AGE 30
+ // Used when there are multiple CLUT variants of a texture, to avoid blowing up memory. See #10418
+ // We should change this to do shader-based palette expansion.
+-#define TEXTURE_KILL_AGE_CLUT 6
++#define TEXTURE_KILL_AGE_CLUT 2
+ 
+-#define TEXTURE_CLUT_VARIANTS_MIN 6
++#define TEXTURE_CLUT_VARIANTS_MIN 4
+ 
+ // Try to be prime to other decimation intervals.
+ #define TEXCACHE_DECIMATION_INTERVAL 13
++#define TEXCACHE_BURST_DECIMATE_COUNT 24
+ 
+ // Below these sizes (in host memory, see EstimateTexMemoryUsage) nothing is evicted. Above them, textures
+ // that haven't been used for the kill age are. A single 2048x2048 replacement is 16MB.
+@@ -74,8 +75,8 @@
+ // Decimate() only evicts textures unused for TEXTURE_SECOND_KILL_AGE frames, so a texture rewritten many
+ // times per frame fills the secondary cache with versions faster than they age. Above either of these,
+ // the least recently used ones go right away.
+-#define TEXCACHE_SECOND_MAX_BYTES 24 * 1024 * 1024
+-#define TEXCACHE_SECOND_MAX_ENTRIES 512
++#define TEXCACHE_SECOND_MAX_BYTES 12 * 1024 * 1024
++#define TEXCACHE_SECOND_MAX_ENTRIES 128
+ 
+ static bool MatchFramebuffer(const TextureDefinition &entry, VirtualFramebuffer *framebuffer, u32 texaddrOffset, RasterChannel channel, bool useBufferedRendering, FramebufferMatchInfo *matchInfo);
+ static bool GetBestFramebufferCandidate(FramebufferManagerCommon *fbManager, const TextureDefinition &entry, u32 texAddrOffset, AttachCandidate *bestCandidate, const char *context);
+@@ -984,6 +985,7 @@ TextureApplyResult TextureCacheCommon::ApplyTexture(bool doBind) {
+ 
+ 	VERBOSE_LOG(Log::TexCache, "%08x: Creating new texture, hash %08x (maxSeenV=%d), w: %d h: %d, creating", texaddr, entry->fullhash, entry->maxSeenV, w, h);
+ 
++	texturesCreatedSinceDecimate_++;
+ 	BuildTexture(entry);
+ 	ForgetLastTexture();  // is this needed?
+ 	return ApplyTextureFinish(entry, doBind);
+@@ -1149,8 +1151,9 @@ static bool GetBestFramebufferCandidate(FramebufferManagerCommon *fbManager, con
+ 
+ // Removes old textures.
+ void TextureCacheCommon::Decimate(const TexCacheEntry *const exceptThisOne, bool forcePressure) {
+-	if (--decimationCounter_ <= 0) {
++	if (texturesCreatedSinceDecimate_ >= TEXCACHE_BURST_DECIMATE_COUNT || --decimationCounter_ <= 0) {
+ 		decimationCounter_ = TEXCACHE_DECIMATION_INTERVAL;
++		texturesCreatedSinceDecimate_ = 0;
+ 	} else {
+ 		return;
+ 	}
+diff --git a/GPU/Common/TextureCacheCommon.h b/GPU/Common/TextureCacheCommon.h
+index fb03ec8..67a0e83 100644
+--- a/GPU/Common/TextureCacheCommon.h
++++ b/GPU/Common/TextureCacheCommon.h
+@@ -540,6 +540,7 @@ class TextureCacheCommon {
+ 	bool clearCacheNextFrame_ = false;
+ 
+ 	int decimationCounter_ = 0;
++	int texturesCreatedSinceDecimate_ = 0;
+ 	int texelsScaledThisFrame_ = 0;
+ 	double replacementTimeThisFrame_ = 0;
+ 	// Recomputed once per frame. Depends FPS and soon also config.

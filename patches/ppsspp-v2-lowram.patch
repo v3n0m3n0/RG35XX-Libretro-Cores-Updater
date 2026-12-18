@@ -1,0 +1,68 @@
+diff --git a/GPU/Common/TextureCacheCommon.cpp b/GPU/Common/TextureCacheCommon.cpp
+index 63ea5e3..1ea9170 100644
+--- a/GPU/Common/TextureCacheCommon.cpp
++++ b/GPU/Common/TextureCacheCommon.cpp
+@@ -50,8 +50,8 @@
+ // Videos should be updated every few frames, so we forget quickly.
+ 
+ // If a texture hasn't been seen for this many frames, get rid of it.
+-#define TEXTURE_KILL_AGE 200
+-#define TEXTURE_SECOND_KILL_AGE 100
++#define TEXTURE_KILL_AGE 60
++#define TEXTURE_SECOND_KILL_AGE 30
+ // Used when there are multiple CLUT variants of a texture, to avoid blowing up memory. See #10418
+ // We should change this to do shader-based palette expansion.
+ #define TEXTURE_KILL_AGE_CLUT 6
+@@ -63,14 +63,15 @@
+ 
+ // Below these sizes (in host memory, see EstimateTexMemoryUsage) nothing is evicted. Above them, textures
+ // that haven't been used for the kill age are. A single 2048x2048 replacement is 16MB.
+-#define TEXCACHE_MIN_PRESSURE 128 * 1024 * 1024
+-#define TEXCACHE_SECOND_MIN_PRESSURE 32 * 1024 * 1024
++#define TEXCACHE_MIN_PRESSURE 24 * 1024 * 1024
++#define TEXCACHE_SECOND_MIN_PRESSURE 8 * 1024 * 1024
++#define TEXCACHE_MAX_BYTES 36 * 1024 * 1024
+ 
+ // Decimate() only evicts textures unused for TEXTURE_SECOND_KILL_AGE frames, so a texture rewritten many
+ // times per frame fills the secondary cache with versions faster than they age. Above either of these,
+ // the least recently used ones go right away.
+-#define TEXCACHE_SECOND_MAX_BYTES 128 * 1024 * 1024
+-#define TEXCACHE_SECOND_MAX_ENTRIES 4096
++#define TEXCACHE_SECOND_MAX_BYTES 24 * 1024 * 1024
++#define TEXCACHE_SECOND_MAX_ENTRIES 512
+ 
+ static bool MatchFramebuffer(const TextureDefinition &entry, VirtualFramebuffer *framebuffer, u32 texaddrOffset, RasterChannel channel, bool useBufferedRendering, FramebufferMatchInfo *matchInfo);
+ static bool GetBestFramebufferCandidate(FramebufferManagerCommon *fbManager, const TextureDefinition &entry, u32 texAddrOffset, AttachCandidate *bestCandidate, const char *context);
+@@ -1178,6 +1179,32 @@ void TextureCacheCommon::Decimate(const TexCacheEntry *const exceptThisOne, bool
+ 		}
+ 	}
+ 
++	// Hard LRU cap for low-RAM devices (e.g. RG35XX 256MB) so active textures cannot grow unboundedly.
++	if (cacheSizeEstimate > TEXCACHE_MAX_BYTES) {
++		ForgetLastTexture();
++		std::vector<TexCache::const_iterator> byAge;
++		byAge.reserve(cache_.Map().size());
++		for (TexCache::const_iterator iter = cache_.Map().begin(); iter != cache_.Map().end(); ++iter) {
++			if (iter->second.get() == exceptThisOne) {
++				continue;
++			}
++			byAge.push_back(iter);
++		}
++		std::sort(byAge.begin(), byAge.end(), [](const TexCache::const_iterator &a, const TexCache::const_iterator &b) {
++			return a->second->lastFrame < b->second->lastFrame;
++		});
++		const s64 had = cacheSizeEstimate;
++		for (TexCache::const_iterator iter : byAge) {
++			if (cacheSizeEstimate <= TEXCACHE_MAX_BYTES / 2) {
++				break;
++			}
++			cacheSizeEstimate -= iter->second->EstimateTexMemoryUsage();
++			ReleaseTexture(iter->second.get(), true);
++			cache_.Erase(iter);
++		}
++		DEBUG_LOG(Log::TexCache, "Primary texture cache over its limit, dropped %d estimated bytes - now %d bytes", (int)(had - cacheSizeEstimate), (int)cacheSizeEstimate);
++	}
++
+ 	s64 secondCacheSizeEstimate = SecondCacheSizeEstimate();
+ 	// If enabled, we also need to clear the secondary cache.
+ 	if (forcePressure || secondCacheSizeEstimate >= TEXCACHE_SECOND_MIN_PRESSURE) {

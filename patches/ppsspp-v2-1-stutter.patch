@@ -1,0 +1,171 @@
+diff --git a/Core/FileSystems/BlockDevices.cpp b/Core/FileSystems/BlockDevices.cpp
+index 50479f1..dcd8e97 100644
+--- a/Core/FileSystems/BlockDevices.cpp
++++ b/Core/FileSystems/BlockDevices.cpp
+@@ -1153,9 +1153,17 @@ bool NPDRMDemoBlockDevice::ReadBlock(int blockNumber, u8 *outPtr, bool uncached)
+ 	return true;
+ }
+ 
++struct CHDHunkSlot {
++	u32 hunk = (u32)-1;
++	u64 lastUse = 0;
++	std::vector<u8> data;
++};
++
+ struct CHDImpl {
+ 	chd_file *chd = nullptr;
+ 	const chd_header *header = nullptr;
++	std::vector<CHDHunkSlot> hunkCache;
++	u64 cacheClock = 0;
+ };
+ 
+ struct ExtendedCoreFile {
+@@ -1287,11 +1295,19 @@ CHDFileBlockDevice::CHDFileBlockDevice(FileLoader *fileLoader)
+ 		return;
+ 	}
+ 
+-	readBuffer = new u8[impl_->header->hunkbytes];
+-	currentHunk = -1;
+ 	blocksPerHunk = impl_->header->hunkbytes / impl_->header->unitbytes;
+ 	numBlocks = impl_->header->unitcount;
+ 
++	// Small bounded LRU hunk cache (<= 512 KB, 2..16 hunks) to avoid re-decompressing alternating audio/map hunks.
++	const size_t maxHunkCacheBytes = 512 * 1024;
++	const size_t cacheSlots = std::max<size_t>(2, std::min<size_t>(16, maxHunkCacheBytes / impl_->header->hunkbytes));
++	impl_->hunkCache.resize(cacheSlots);
++	for (auto &slot : impl_->hunkCache) {
++		slot.hunk = (u32)-1;
++		slot.lastUse = 0;
++		slot.data.resize(impl_->header->hunkbytes);
++	}
++
+ 	_dbg_assert_(errorString_.empty());
+ }
+ 
+@@ -1314,18 +1330,32 @@ bool CHDFileBlockDevice::ReadBlock(int blockNumber, u8 *outPtr, bool uncached) {
+ 	u32 hunk = blockNumber / blocksPerHunk;
+ 	u32 blockInHunk = blockNumber % blocksPerHunk;
+ 
+-	if (currentHunk != hunk) {
+-		chd_error err = chd_read(impl_->chd, hunk, readBuffer);
++	CHDHunkSlot *hit = nullptr;
++	CHDHunkSlot *victim = &impl_->hunkCache[0];
++	for (auto &slot : impl_->hunkCache) {
++		if (slot.hunk == hunk) {
++			hit = &slot;
++			break;
++		}
++		if (slot.lastUse < victim->lastUse) {
++			victim = &slot;
++		}
++	}
++	if (!hit) {
++		chd_error err = chd_read(impl_->chd, hunk, victim->data.data());
+ 		if (err != CHDERR_NONE) {
+ 			ERROR_LOG(Log::Loader, "CHD read failed: %d %d %s", blockNumber, hunk, chd_error_string(err));
+ 			NotifyReadError("CHD read failed");
+-			currentHunk = -1;
++			victim->hunk = (u32)-1;
++			victim->lastUse = 0;
+ 			memset(outPtr, 0, GetBlockSize());
+ 			return false;
+ 		}
+-		currentHunk = hunk;
++		victim->hunk = hunk;
++		hit = victim;
+ 	}
+-	memcpy(outPtr, readBuffer + blockInHunk * impl_->header->unitbytes, GetBlockSize());
++	hit->lastUse = ++impl_->cacheClock;
++	memcpy(outPtr, hit->data.data() + blockInHunk * impl_->header->unitbytes, GetBlockSize());
+ 	return true;
+ }
+ 
+diff --git a/GPU/Common/TextureCacheCommon.cpp b/GPU/Common/TextureCacheCommon.cpp
+index 1ea9170..4d4314b 100644
+--- a/GPU/Common/TextureCacheCommon.cpp
++++ b/GPU/Common/TextureCacheCommon.cpp
+@@ -50,7 +50,7 @@
+ // Videos should be updated every few frames, so we forget quickly.
+ 
+ // If a texture hasn't been seen for this many frames, get rid of it.
+-#define TEXTURE_KILL_AGE 60
++#define TEXTURE_KILL_AGE 90
+ #define TEXTURE_SECOND_KILL_AGE 30
+ // Used when there are multiple CLUT variants of a texture, to avoid blowing up memory. See #10418
+ // We should change this to do shader-based palette expansion.
+@@ -66,6 +66,10 @@
+ #define TEXCACHE_MIN_PRESSURE 24 * 1024 * 1024
+ #define TEXCACHE_SECOND_MIN_PRESSURE 8 * 1024 * 1024
+ #define TEXCACHE_MAX_BYTES 36 * 1024 * 1024
++#define TEXCACHE_TRIM_TARGET_BYTES 32 * 1024 * 1024
++#define TEXCACHE_TRIM_STEP_BYTES 3 * 1024 * 1024
++#define TEXCACHE_TRIM_MAX_COUNT 48
++#define TEXCACHE_HARD_MAX_BYTES 44 * 1024 * 1024
+ 
+ // Decimate() only evicts textures unused for TEXTURE_SECOND_KILL_AGE frames, so a texture rewritten many
+ // times per frame fills the secondary cache with versions faster than they age. Above either of these,
+@@ -1179,30 +1183,44 @@ void TextureCacheCommon::Decimate(const TexCacheEntry *const exceptThisOne, bool
+ 		}
+ 	}
+ 
+-	// Hard LRU cap for low-RAM devices (e.g. RG35XX 256MB) so active textures cannot grow unboundedly.
++	// Low-RAM incremental LRU trim (soft cap 36 MB -> 32 MB, max 3 MB / 48 textures per tick)
++	// with emergency hard cap at 44 MB so heavy scenes (e.g. Dante's Inferno) cannot OOM.
+ 	if (cacheSizeEstimate > TEXCACHE_MAX_BYTES) {
+ 		ForgetLastTexture();
++		const bool emergency = cacheSizeEstimate > TEXCACHE_HARD_MAX_BYTES;
+ 		std::vector<TexCache::const_iterator> byAge;
+ 		byAge.reserve(cache_.Map().size());
+ 		for (TexCache::const_iterator iter = cache_.Map().begin(); iter != cache_.Map().end(); ++iter) {
+ 			if (iter->second.get() == exceptThisOne) {
+ 				continue;
+ 			}
++			if (!emergency && iter->second->lastFrame + 1 >= gpuStats.totals.numFlips) {
++				continue;
++			}
+ 			byAge.push_back(iter);
+ 		}
+ 		std::sort(byAge.begin(), byAge.end(), [](const TexCache::const_iterator &a, const TexCache::const_iterator &b) {
+ 			return a->second->lastFrame < b->second->lastFrame;
+ 		});
+ 		const s64 had = cacheSizeEstimate;
++		s64 evictedBytes = 0;
++		int evictedCount = 0;
+ 		for (TexCache::const_iterator iter : byAge) {
+-			if (cacheSizeEstimate <= TEXCACHE_MAX_BYTES / 2) {
++			if (cacheSizeEstimate <= TEXCACHE_TRIM_TARGET_BYTES) {
++				break;
++			}
++			if (!emergency && (evictedBytes >= TEXCACHE_TRIM_STEP_BYTES || evictedCount >= TEXCACHE_TRIM_MAX_COUNT)) {
+ 				break;
+ 			}
+-			cacheSizeEstimate -= iter->second->EstimateTexMemoryUsage();
++			const s64 entryBytes = iter->second->EstimateTexMemoryUsage();
++			cacheSizeEstimate -= entryBytes;
++			evictedBytes += entryBytes;
++			evictedCount++;
+ 			ReleaseTexture(iter->second.get(), true);
+ 			cache_.Erase(iter);
+ 		}
+-		DEBUG_LOG(Log::TexCache, "Primary texture cache over its limit, dropped %d estimated bytes - now %d bytes", (int)(had - cacheSizeEstimate), (int)cacheSizeEstimate);
++		DEBUG_LOG(Log::TexCache, "Primary texture cache %s trimmed %d bytes (%d textures) - now %d bytes",
++			emergency ? "hard" : "soft", (int)(had - cacheSizeEstimate), evictedCount, (int)cacheSizeEstimate);
+ 	}
+ 
+ 	s64 secondCacheSizeEstimate = SecondCacheSizeEstimate();
+diff --git a/GPU/GLES/GPU_GLES.cpp b/GPU/GLES/GPU_GLES.cpp
+index e8a91df..77b7ec1 100644
+--- a/GPU/GLES/GPU_GLES.cpp
++++ b/GPU/GLES/GPU_GLES.cpp
+@@ -194,6 +194,11 @@ void GPU_GLES::BuildReportingInfo() {
+ void GPU_GLES::DeviceLost() {
+ 	INFO_LOG(Log::G3D, "GPU_GLES: DeviceLost");
+ 
++	// In libretro, ContextDestroy/DeviceLost runs before ~GPU_GLES(), clearing draw_ and linkedShaderCache_.
++	if (shaderCachePath_.Valid() && draw_ && g_Config.bShaderCache) {
++		shaderManagerGL_->SaveCache(shaderCachePath_, &drawEngine_);
++	}
++
+ 	// Simply drop all caches and textures.
+ 	// FBOs appear to survive? Or no?
+ 	// TransformDraw has registered as a GfxResourceHolder.
