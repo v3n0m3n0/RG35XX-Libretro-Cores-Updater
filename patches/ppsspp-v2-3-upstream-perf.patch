@@ -1,0 +1,416 @@
+diff --git a/Common/GPU/OpenGL/GLCommon.h b/Common/GPU/OpenGL/GLCommon.h
+index aa393f9..c761c06 100644
+--- a/Common/GPU/OpenGL/GLCommon.h
++++ b/Common/GPU/OpenGL/GLCommon.h
+@@ -33,6 +33,15 @@
+ 
+ #ifdef USING_GLES2
+ 
++// RG35XX: the SGX gl2ext.h predates EXT_clip_cull_distance.
++#ifndef GL_MAX_CLIP_DISTANCES_EXT
++#define GL_MAX_CLIP_DISTANCES_EXT 0x0D32
++#endif
++
++#ifndef GL_MAX_CULL_DISTANCES_EXT
++#define GL_MAX_CULL_DISTANCES_EXT 0x82F9
++#endif
++
+ #ifndef GL_MIN_EXT
+ #define GL_MIN_EXT 0x8007
+ #endif
+diff --git a/Common/Math/CrossSIMD.h b/Common/Math/CrossSIMD.h
+index ea05f9f..4d436de 100644
+--- a/Common/Math/CrossSIMD.h
++++ b/Common/Math/CrossSIMD.h
+@@ -924,10 +924,18 @@ struct Vec4F32 {
+ 	Vec4F32 ShuffleWWWW() const { return Vec4F32{vdupq_lane_f32(vget_high_f32(v), 1)}; }
+ 
+ 	Vec4S32 CompareEq(Vec4F32 other) const { return Vec4S32{ vreinterpretq_s32_u32(vceqq_f32(v, other.v)) }; }
++#if !PPSSPP_ARCH(ARM64_NEON) && defined(__GNUC__) && !defined(__clang__)
++	// Ordered float compares as single NEON instructions on 32-bit ARM with GCC (avoids 4x VFP + vmrs stalls).
++	Vec4S32 CompareLt(Vec4F32 other) const { int32x4_t r; __asm__("vcgt.f32 %q0, %q2, %q1" : "=w"(r) : "w"(v), "w"(other.v)); return Vec4S32{ r }; }
++	Vec4S32 CompareGt(Vec4F32 other) const { int32x4_t r; __asm__("vcgt.f32 %q0, %q1, %q2" : "=w"(r) : "w"(v), "w"(other.v)); return Vec4S32{ r }; }
++	Vec4S32 CompareLe(Vec4F32 other) const { int32x4_t r; __asm__("vcge.f32 %q0, %q2, %q1" : "=w"(r) : "w"(v), "w"(other.v)); return Vec4S32{ r }; }
++	Vec4S32 CompareGe(Vec4F32 other) const { int32x4_t r; __asm__("vcge.f32 %q0, %q1, %q2" : "=w"(r) : "w"(v), "w"(other.v)); return Vec4S32{ r }; }
++#else
+ 	Vec4S32 CompareLt(Vec4F32 other) const { return Vec4S32{ vreinterpretq_s32_u32(vcltq_f32(v, other.v)) }; }
+ 	Vec4S32 CompareGt(Vec4F32 other) const { return Vec4S32{ vreinterpretq_s32_u32(vcgtq_f32(v, other.v)) }; }
+ 	Vec4S32 CompareLe(Vec4F32 other) const { return Vec4S32{ vreinterpretq_s32_u32(vcleq_f32(v, other.v)) }; }
+ 	Vec4S32 CompareGe(Vec4F32 other) const { return Vec4S32{ vreinterpretq_s32_u32(vcgeq_f32(v, other.v)) }; }
++#endif
+ 
+ 	// One of many possible solutions. Sometimes we could also use vld4q_f32 probably..
+ 	static void Transpose(Vec4F32 &col0, Vec4F32 &col1, Vec4F32 &col2, Vec4F32 &col3) {
+diff --git a/GPU/Common/DrawEngineCommon.cpp b/GPU/Common/DrawEngineCommon.cpp
+index 74b94de..5376339 100644
+--- a/GPU/Common/DrawEngineCommon.cpp
++++ b/GPU/Common/DrawEngineCommon.cpp
+@@ -385,7 +385,14 @@ static inline Vec4F32 BoundingBoxPos(const s8 *data) {
+ 
+ // a / b, rounded correctly (ARM32 NEON can only approximate it).
+ static inline Vec4F32 DivideExact(Vec4F32 a, Vec4F32 b) {
+-#if PPSSPP_ARCH(ARM_NEON) && !PPSSPP_ARCH(ARM64_NEON)
++#if PPSSPP_ARCH(ARM_NEON) && !PPSSPP_ARCH(ARM64_NEON) && defined(__GNUC__) && !defined(__clang__)
++	// GCC extracts the lanes below through core registers (NEON to ARM transfers stall the Cortex-A9). Pinned
++	// to q0/q1, whose lanes are s0-s7, the four VFP divides work in place.
++	register float32x4_t ra __asm__("q0") = a.v;
++	register float32x4_t rb __asm__("q1") = b.v;
++	__asm__("vdiv.f32 s0, s0, s4\n\tvdiv.f32 s1, s1, s5\n\tvdiv.f32 s2, s2, s6\n\tvdiv.f32 s3, s3, s7" : "+w"(ra) : "w"(rb));
++	return Vec4F32{ ra };
++#elif PPSSPP_ARCH(ARM_NEON) && !PPSSPP_ARCH(ARM64_NEON)
+ 	// The VFP registers overlap the NEON ones, so these divide in place.
+ 	float32x4_t r = a.v;
+ 	r = vsetq_lane_f32(vgetq_lane_f32(a.v, 0) / vgetq_lane_f32(b.v, 0), r, 0);
+@@ -603,7 +610,10 @@ static bool TestBoundingBoxFast(const float *cullMatrix, const void *vdata, cons
+ 	// Otherwise the CPU clips at the near plane and culls like the GE, including the range culling after clipping, and
+ 	// the vertices stay on hardware transform, the same math as the other passes over the surface: mixing in software
+ 	// transform made those depth tests fail on PowerVR. What it can't clip is left to the clip distance.
+-	const bool cpuCulls = cpuCullSupported && !gpuDoesZ && (!clipPlanesDoIt || correctCullAfterClip) && gstate.isDepthClipEnabled() && (gstate_c.Use(GPU_USE_CLIP_DISTANCE) || CpuCanClipAll());
++	// Without clip distances (GLES2: PowerVR SGX), the clip planes can't do it, and leaving those draws out sent them
++	// to the software transform, for every vertex. The CPU clips the near plane like the GE, GL clips the far one.
++	const bool planesNeedGPU = clipPlanesDoIt && !correctCullAfterClip && gstate_c.Use(GPU_USE_CLIP_DISTANCE);
++	const bool cpuCulls = cpuCullSupported && !gpuDoesZ && !planesNeedGPU && gstate.isDepthClipEnabled() && (gstate_c.Use(GPU_USE_CLIP_DISTANCE) || CpuCanClipAll());
+ 	if (cpuCulls) {
+ 		if (AnyCompareBitsSet(anyOutsideZ)) {
+ 			flags |= ClipInfoFlags::CpuCull;
+diff --git a/GPU/Common/TextureCacheCommon.cpp b/GPU/Common/TextureCacheCommon.cpp
+index 99b68f2..a3ab65c 100644
+--- a/GPU/Common/TextureCacheCommon.cpp
++++ b/GPU/Common/TextureCacheCommon.cpp
+@@ -559,6 +559,11 @@ TextureApplyResult TextureCacheCommon::ApplyTexture(bool doBind) {
+ 		level = std::max(0, gstate.getTexLevelOffset16() / 16);
+ 	}
+ 	const u32 texaddr = gstate.getTextureAddress(level);
++	// RG35XX: streaming texture detection (content rewritten every frame -> recycle GL object).
++	bool contentChanged = false;
++	bool streaming = false;
++	const int curFrame = gpuStats.totals.numFlips;
++	u8 nextMissStreak = 0;
+ 	if (!Memory::IsValidTextureAddress(texaddr)) {
+ 		// Bind a null texture and return.
+ 		Unbind();
+@@ -797,9 +802,18 @@ TextureApplyResult TextureCacheCommon::ApplyTexture(bool doBind) {
+ 
+ 					const u64 secondKeyOld = (u64)entry->fullhash | ((u64)cluthash << 32);
+ 
++					// RG35XX: streaming texture detection — recycle GL object instead of recreating (~2 ms on SGX).
++					contentChanged = true;
++					const bool soon = curFrame - entry->lastChangeFrame <= 2;
++					nextMissStreak = soon ? (u8)std::min(entry->missStreak + 1, 255) : 1;
++					streaming = isVideo || (soon && entry->missStreak >= 2);
+ 					// Start by throwing the old entry into the secondary cache - but only if not video.
+-					// If it's video, just drop it.
+-					if (!isVideo) {
++					// If it's video or streaming, recycle or drop it.
++					if (streaming) {
++						RecycleTexture(entry);
++						delete entry;
++						entry = nullptr;
++					} else if (!isVideo) {
+ 						TexCache::iterator secondIterOld = secondCache_.find(secondKeyOld);
+ 						if (secondIterOld == secondCache_.end()) {
+ 							DEBUG_LOG(Log::TexCache, "%08x: Hash changed from old %08x to new %08x, moving old entry to secondary cache (%dx%d)", texaddr, entry->fullhash, newFullHash, w, h);
+@@ -843,6 +857,8 @@ TextureApplyResult TextureCacheCommon::ApplyTexture(bool doBind) {
+ 							TexCacheEntry *secondEntry = secondIterNew->second.release();
+ 							secondCache_.erase(secondIterNew);
+ 							entry = secondEntry;
++							entry->lastChangeFrame = curFrame;
++							entry->missStreak = 0;
+ 							// Make sure the address is correct.
+ 							if (entry->addr != texaddr) {
+ 								DEBUG_LOG(Log::TexCache, "%08x: Texture matched with secondary cache entry with hash %08x at other address %08x. Updating address.", texaddr, newFullHash, entry->addr);
+@@ -985,8 +1001,16 @@ TextureApplyResult TextureCacheCommon::ApplyTexture(bool doBind) {
+ 
+ 	VERBOSE_LOG(Log::TexCache, "%08x: Creating new texture, hash %08x (maxSeenV=%d), w: %d h: %d, creating", texaddr, entry->fullhash, entry->maxSeenV, w, h);
+ 
+-	texturesCreatedSinceDecimate_++;
++	if (contentChanged) {
++		entry->lastChangeFrame = curFrame;
++		entry->missStreak = nextMissStreak;
++	}
++	rebuildStreaming_ = streaming || isVideo;
++	if (!rebuildStreaming_) {
++		texturesCreatedSinceDecimate_++;
++	}
+ 	BuildTexture(entry);
++	rebuildStreaming_ = false;
+ 	ForgetLastTexture();  // is this needed?
+ 	return ApplyTextureFinish(entry, doBind);
+ }
+@@ -1191,6 +1215,9 @@ void TextureCacheCommon::Decimate(const TexCacheEntry *const exceptThisOne, bool
+ 	if (cacheSizeEstimate > TEXCACHE_MAX_BYTES) {
+ 		ForgetLastTexture();
+ 		const bool emergency = cacheSizeEstimate > TEXCACHE_HARD_MAX_BYTES;
++		if (emergency) {
++			DropSpares();
++		}
+ 		std::vector<TexCache::const_iterator> byAge;
+ 		byAge.reserve(cache_.Map().size());
+ 		for (TexCache::const_iterator iter = cache_.Map().begin(); iter != cache_.Map().end(); ++iter) {
+diff --git a/GPU/Common/TextureCacheCommon.h b/GPU/Common/TextureCacheCommon.h
+index 67a0e83..0637ba1 100644
+--- a/GPU/Common/TextureCacheCommon.h
++++ b/GPU/Common/TextureCacheCommon.h
+@@ -195,6 +195,9 @@ struct TexCacheEntry {
+ #endif
+ 	int lastFrame;
+ 	int lastSyncDomain;
++	// RG35XX: frame of the last content change, and consecutive misses in the secondary cache (streaming textures).
++	int lastChangeFrame = 0;
++	u8 missStreak = 0;
+ 	// Bytes of host memory the texture takes, set when it's built. See EstimateTexMemoryUsage.
+ 	u32 hostMemorySize = 0;
+ 
+@@ -482,6 +485,10 @@ class TextureCacheCommon {
+ 	virtual void Unbind() = 0;
+ 	virtual void BuildTexture(TexCacheEntry *const entry) = 0;
+ 	virtual void ReleaseTexture(TexCacheEntry *entry, bool delete_them) = 0;
++	// RG35XX: keeps the GL object of a streaming texture for glTexSubImage2D reuse instead of glTexImage2D.
++	virtual void RecycleTexture(TexCacheEntry *entry) { ReleaseTexture(entry, true); }
++	virtual void DropSpares() {}
++	bool rebuildStreaming_ = false;
+ 	VirtualFramebuffer *SetTextureFramebuffer(const AttachCandidate &candidate, RasterChannel *framebufferTextureChannel);
+ 	void Decimate(const TexCacheEntry *const exceptThisOne, bool forcePressure);  // forcePressure defaults to false.
+ 	void LimitSecondCache();
+diff --git a/GPU/GLES/TextureCacheGLES.cpp b/GPU/GLES/TextureCacheGLES.cpp
+index 249752d..872f13e 100644
+--- a/GPU/GLES/TextureCacheGLES.cpp
++++ b/GPU/GLES/TextureCacheGLES.cpp
+@@ -54,12 +54,40 @@ void TextureCacheGLES::ReleaseTexture(TexCacheEntry *entry, bool delete_them) {
+ 	// Delete even when !delete_them (device lost): the GLRTexture is a heap object that only the deleter
+ 	// frees, and the deleter skips the GL calls itself once the context is gone.
+ 	if (entry->textureName && render_) {
++		textureShapes_.erase(entry->textureName);
+ 		render_->DeleteTexture(entry->textureName);
+ 	}
+ 	entry->textureName = nullptr;
+ }
+ 
++void TextureCacheGLES::RecycleTexture(TexCacheEntry *entry) {
++	auto it = entry->textureName ? textureShapes_.find(entry->textureName) : textureShapes_.end();
++	if (it == textureShapes_.end() || !render_) {
++		ReleaseTexture(entry, true);
++		return;
++	}
++	SpareTexture spare = it->second;
++	spare.lastFrame = entry->lastFrame;
++	spares_.push_back(spare);
++	entry->textureName = nullptr;
++	if (spares_.size() > kMaxSpares) {
++		textureShapes_.erase(spares_.front().tex);
++		render_->DeleteTexture(spares_.front().tex);
++		spares_.erase(spares_.begin());
++	}
++}
++
++void TextureCacheGLES::DropSpares() {
++	for (const SpareTexture &spare : spares_) {
++		textureShapes_.erase(spare.tex);
++		if (render_)
++			render_->DeleteTexture(spare.tex);
++	}
++	spares_.clear();
++}
++
+ void TextureCacheGLES::Clear(bool delete_them) {
++	DropSpares();
+ 	TextureCacheCommon::Clear(delete_them);
+ }
+ 
+@@ -229,8 +257,24 @@ void TextureCacheGLES::BuildTexture(TexCacheEntry *const entry) {
+ 		dstFmt = Draw::DataFormat::R8_UNORM;
+ 	}
+ 
++	bool reused = false;
++
+ 	if (plan.depth == 1) {
+-		entry->textureName = render_->CreateTexture(GL_TEXTURE_2D, tw, th, 1, plan.levelsToCreate);
++		if (rebuildStreaming_) {
++			const int curFrame = gpuStats.totals.numFlips;
++			for (size_t i = 0; i < spares_.size(); i++) {
++				const SpareTexture &spare = spares_[i];
++				if (spare.w == tw && spare.h == th && spare.levels == plan.levelsToCreate && spare.fmt == dstFmt && spare.lastFrame < curFrame) {
++					entry->textureName = spare.tex;
++					spares_.erase(spares_.begin() + i);
++					reused = true;
++					break;
++				}
++			}
++		}
++		if (!reused)
++			entry->textureName = render_->CreateTexture(GL_TEXTURE_2D, tw, th, 1, plan.levelsToCreate);
++		textureShapes_[entry->textureName] = SpareTexture{ entry->textureName, tw, th, plan.levelsToCreate, dstFmt, 0 };
+ 	} else {
+ 		_dbg_assert_(draw_->GetDeviceCaps().texture3DSupported);
+ 		entry->textureName = render_->CreateTexture(GL_TEXTURE_3D, tw, th, plan.depth, 1);
+@@ -308,7 +352,10 @@ void TextureCacheGLES::BuildTexture(TexCacheEntry *const entry) {
+ 			LoadTextureLevel(*entry, data, dataSize, stride, plan, srcLevel, dstFmt, TexDecodeFlags::REVERSE_COLORS);
+ 
+ 			// NOTE: TextureImage takes ownership of data, so we don't free it afterwards.
+-			render_->TextureImage(entry->textureName, i, mipWidth, mipHeight, 1, dstFmt, data, GLRAllocType::ALIGNED);
++			if (reused)
++				render_->TextureSubImageInit(entry->textureName, i, 0, 0, mipWidth, mipHeight, dstFmt, data, GLRAllocType::ALIGNED);
++			else
++				render_->TextureImage(entry->textureName, i, mipWidth, mipHeight, 1, dstFmt, data, GLRAllocType::ALIGNED);
+ 		}
+ 
+ 		bool genMips = plan.levelsToCreate > plan.levelsToLoad;
+diff --git a/GPU/GLES/TextureCacheGLES.h b/GPU/GLES/TextureCacheGLES.h
+index 2c602c0..e1c5b41 100644
+--- a/GPU/GLES/TextureCacheGLES.h
++++ b/GPU/GLES/TextureCacheGLES.h
+@@ -17,6 +17,9 @@
+ 
+ #pragma once
+ 
++#include <unordered_map>
++#include <vector>
++
+ #include "Common/GPU/OpenGL/GLFeatures.h"
+ #include "Common/GPU/OpenGL/GLCommon.h"
+ #include "Common/GPU/OpenGL/GLRenderManager.h"
+@@ -57,6 +60,8 @@ class TextureCacheGLES : public TextureCacheCommon {
+ 
+ 	void Unbind() override;
+ 	void ReleaseTexture(TexCacheEntry *entry, bool delete_them) override;
++	void RecycleTexture(TexCacheEntry *entry) override;
++	void DropSpares() override;
+ 
+ 	void BindAsClutTexture(Draw::Texture *tex, bool smooth) override;
+ 	void *GetNativeTextureView(const TexCacheEntry *entry, bool flat) const override;
+@@ -72,6 +77,17 @@ class TextureCacheGLES : public TextureCacheCommon {
+ 
+ 	GLRTexture *lastBoundTexture_ = nullptr;
+ 
++	// RG35XX: recycled GL texture objects for streaming textures of matching shape.
++	struct SpareTexture {
++		GLRTexture *tex;
++		int w, h, levels;
++		Draw::DataFormat fmt;
++		int lastFrame;
++	};
++	std::unordered_map<GLRTexture *, SpareTexture> textureShapes_;
++	std::vector<SpareTexture> spares_;
++	static constexpr size_t kMaxSpares = 4;
++
+ 	FramebufferManagerGLES *framebufferManagerGL_;
+ 	DrawEngineGLES *drawEngine_;
+ 
+diff --git a/ext/lzma-sdk/CpuArch.c b/ext/lzma-sdk/CpuArch.c
+index 342280d..f00c9a6 100644
+--- a/ext/lzma-sdk/CpuArch.c
++++ b/ext/lzma-sdk/CpuArch.c
+@@ -907,6 +907,19 @@ static unsigned long MY_getauxval(int aux)
+ #endif
+ // MY_HWCAP_CHECK_FUNC (ASIMD)
+ #elif defined(MY_CPU_ARM)
++// RG35XX: Linux 3.10 sysroot headers predate these HWCAP2 bits (3.11).
++#ifndef HWCAP2_AES
++#define HWCAP2_AES   (1 << 0)
++#endif
++#ifndef HWCAP2_SHA1
++#define HWCAP2_SHA1  (1 << 2)
++#endif
++#ifndef HWCAP2_SHA2
++#define HWCAP2_SHA2  (1 << 3)
++#endif
++#ifndef HWCAP2_CRC32
++#define HWCAP2_CRC32 (1 << 4)
++#endif
+   #define MY_HWCAP_CHECK_FUNC(name) \
+   BoolInt CPU_IsSupported_ ## name(void) { return (MY_getauxval(AT_HWCAP2) & (HWCAP2_ ## name)); }
+   MY_HWCAP_CHECK_FUNC_2(NEON, NEON)
+diff --git a/libretro/libretro.cpp b/libretro/libretro.cpp
+index 3cab2da..54c91c3 100644
+--- a/libretro/libretro.cpp
++++ b/libretro/libretro.cpp
+@@ -112,6 +112,9 @@ static std::mutex output_audio_buffer_mutex;
+ #define VSYNC_SWAP_INTERVAL_RUN_SPEED_THRESHOLD 5.0f
+ 
+ static bool libretro_supports_bitmasks = false;
++// D-Pad mode (core option ppsspp_dpad_mode): what the D-Pad drives, for devices without a stick.
++enum { DPAD_MODE_DPAD, DPAD_MODE_STICK, DPAD_MODE_STICK_DPAD };
++static int dpad_mode = DPAD_MODE_DPAD;
+ static bool show_ip_address_options = true;
+ static bool show_upnp_port_option = true;
+ static bool show_detect_frame_rate_option = true;
+@@ -691,6 +694,14 @@ static void check_variables(CoreParameter &coreParam)
+          g_Config.bAnalogIsCircular = true;
+    }
+ 
++   var.key = "ppsspp_dpad_mode";
++   if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
++      dpad_mode = !strcmp(var.value, "stick")      ? DPAD_MODE_STICK
++                : !strcmp(var.value, "stick_dpad") ? DPAD_MODE_STICK_DPAD
++                : DPAD_MODE_DPAD;
++   else
++      dpad_mode = DPAD_MODE_DPAD;
++
+    var.key = "ppsspp_analog_deadzone";
+    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+       g_Config.fAnalogDeadzone = atof(var.value);
+@@ -1739,6 +1750,12 @@ static void retro_input(void) {
+             ret |= (1 << i);
+    }
+ 
++   // D-Pad mode: in "Stick" the D-Pad no longer reaches the game as the D-Pad.
++   const int16_t dpad = ret;
++   if (dpad_mode == DPAD_MODE_STICK)
++      ret &= ~((1 << RETRO_DEVICE_ID_JOYPAD_UP) | (1 << RETRO_DEVICE_ID_JOYPAD_DOWN) |
++               (1 << RETRO_DEVICE_ID_JOYPAD_LEFT) | (1 << RETRO_DEVICE_ID_JOYPAD_RIGHT));
++
+    u32 buttons = 0;
+    u32 controlledButtons = 0;
+    for (i = 0; i < sizeof(map) / sizeof(*map); i++) {
+@@ -1754,6 +1771,15 @@ static void retro_input(void) {
+    float x_right = input_state_cb(0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_X) / 32767.0f;
+    float y_right = input_state_cb(0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_Y) / -32767.0f;
+ 
++   /* D-Pad as the left stick, for devices without one: only while the real stick is neutral. */
++   if (dpad_mode != DPAD_MODE_DPAD && x_left == 0.0f && y_left == 0.0f) {
++      const int dx = !!(dpad & (1 << RETRO_DEVICE_ID_JOYPAD_RIGHT)) - !!(dpad & (1 << RETRO_DEVICE_ID_JOYPAD_LEFT));
++      const int dy = !!(dpad & (1 << RETRO_DEVICE_ID_JOYPAD_UP))    - !!(dpad & (1 << RETRO_DEVICE_ID_JOYPAD_DOWN));
++      const float mag = (dx && dy) ? 0.70710678f : 1.0f;
++      x_left = dx * mag;
++      y_left = dy * mag;
++   }
++
+    // Analog circle vs square gate compensation,
+    // deadzone and sensitivity copied from ControlMapper.cpp's
+    // ConvertAnalogStick and MapAxisValue functions
+@@ -1907,7 +1933,8 @@ size_t retro_serialize_size(void)
+    if (useEmuThread)
+       EmuThreadPause();
+ 
+-   return (CChunkFileReader::MeasurePtr(state) + 0x800000) & ~0x7FFFFF;
++   // RG35XX: rounded to 1 MB instead of 8 MB so large savestates (e.g. GTA) don't trigger OOM on 256 MB RAM.
++   return (CChunkFileReader::MeasurePtr(state) + 0x100000) & ~0xFFFFF;
+    // We don't unpause intentionally
+ }
+ 
+diff --git a/libretro/libretro_core_options.h b/libretro/libretro_core_options.h
+index 4ee024c..86b3158 100644
+--- a/libretro/libretro_core_options.h
++++ b/libretro/libretro_core_options.h
+@@ -491,6 +491,21 @@ struct retro_core_option_v2_definition option_defs_us[] = {
+       BOOL_OPTIONS,
+       "disabled"
+    },
++   {
++      "ppsspp_dpad_mode",
++      "D-Pad Mode",
++      NULL,
++      "For devices without an analog stick. D-Pad: the PSP D-Pad only. Stick: the D-Pad moves the analog stick only. Stick + D-Pad: both at once. The stick moves only while the real stick is neutral.",
++      NULL,
++      "input",
++      {
++         { "dpad",       "D-Pad" },
++         { "stick",      "Stick" },
++         { "stick_dpad", "Stick + D-Pad" },
++         { NULL, NULL },
++      },
++      "dpad"
++   },
+    {
+       "ppsspp_analog_deadzone",
+       "Analog Deadzone",

@@ -2,19 +2,22 @@
 
 Standalone, non-destructive **Libretro Cores** updater (`Libretro-Cores-Updater.pak`) for **Anbernic RG35XX (2023 / OG)** running the **MiaUI / MinUI ecosystem**.
 
-It updates only `/userdata/Cores/` with optimized ARMv7 cores, backs up your existing cores automatically, and never touches ROMs, saves, BIOS files, ports, kernel (`uImage`), or root filesystem (`/`).
+It updates only `/userdata/Cores/` with optimized ARMv7 Cortex-A9 NEON cores, backs up your existing cores automatically, and never touches ROMs, saves, BIOS files, ports, kernel (`uImage`), or root filesystem (`/`).
 
 ---
 
-## Included Core (`v1.0.0` — PPSSPP `v2.2` Low-RAM)
+## Included Cores (`v1.1.0`)
 
 | Core | Base | Target Path | Size | MD5 |
 | :--- | :--- | :--- | ---: | :--- |
-| **`ppsspp_libretro.so`** | `hrydgard/ppsspp` **`v2.0`** (`30ac244`) | `/userdata/Cores/ppsspp_libretro.so` | `19,723,588 B` | `6ccdb029df35f6181ae8d072834cdfc2` |
+| **`ppsspp_libretro.so`** | `hrydgard/ppsspp` **`v2.0`** (`30ac244`) + MiaUI `v3.0.2` / RG35XX patches | `/userdata/Cores/ppsspp_libretro.so` | `19,642,724 B` (`18.7 MiB`) | `9344d68749cab70cb50958c810f83b65` |
+| **`km_mame2003_xtreme_amped_libretro.so`** | `KMFDManic/mame2003-xtreme` (`9c034c4`) | `/userdata/Cores/km_mame2003_xtreme_amped_libretro.so` | `25,917,036 B` (`24.7 MiB`) | `884b02cda5438fe5ecae09038f64e61d` |
+| **`fbneo_libretro.so`** | `KMFDManic/FBNeo-Xtreme-Amped` (`9dac1c7`) | `/userdata/Cores/fbneo_libretro.so` | `45,547,588 B` (`43.4 MiB`) | `7dc5522c22b705c1fadd753ed8b2d834` |
 
-- **`150%–300%` FPS gain** in demanding 3D titles vs. the stock **`v1.20.4`** core (`30.9 MB` -> `19.7 MB`), with fewer micro-stutters.
-- **PowerVR GLES 2.0 memory stability:** >50% lower peak VRAM/RAM usage and `0.0 MB` ZRAM swap pressure, preventing OOM crashes.
-- **Zero X11 / Wayland dependencies:** Pure EGL/GLESv2 build for MiaUI / MinUI rootfs.
+### What's New in `v1.1.0`
+- **PPSSPP `v2.3` (hybrid):** Combines RG35XX PowerVR GLES 2.0 OOM/CLUT/CHD/shader-cache fixes with **MiaUI `v3.0.2`** upstream optimizations (inline ARMv7 NEON math, `GLES2` plane handling, streaming texture recycling, `ppsspp_dpad_mode`, 1 MB savestate alignment). **`150%–300%` FPS gain** vs. stock `v1.20.4`, zero X11 dependencies.
+- **MAME 2003 Xtreme Amped:** Cortex-A9 NEON build (`USE_CYCLONE=1`) with RG35XX video fixes for fast arcade emulation (MAME 0.78 ROMsets).
+- **FinalBurn Neo (`FBNeo-Xtreme-Amped`):** Arcade-only Cortex-A9 NEON build with 7z and CHD support.
 
 ---
 
@@ -48,10 +51,11 @@ ppsspp_smart_2d_texture_filtering = disabled
 
 ---
 
-## License & Source (GNU GPL v2+)
+## License & Source
 
-- **License:** **GNU GPL v2.0 (or later)** — see [`LICENSE`](LICENSE) (includes full GPLv2 text & PSPSDK BSD notice). Free to use, modify, and redistribute in custom builds/CFW images under GPLv2+.
-- **Source & Modifications:** Built from [`hrydgard/ppsspp`](https://github.com/hrydgard/ppsspp) `v2.0` (`30ac244`) with RG35XX patches in [`patches/`](patches/) and [`tools/build_ppsspp_core.ps1`](tools/build_ppsspp_core.ps1), modified on `2026-12-16` by `@v3n0m3n0` (GPLv2 §2(a)).
-- **Written Offer (GPLv2 §3(b)):** Complete corresponding source is available for at least 3 years upon request via [GitHub Issues](https://github.com/v3n0m3n0/RG35XX-Libretro-Cores-Updater/issues).
+- **PPSSPP (`ppsspp_libretro.so`) — GNU GPL v2.0+ ([`LICENSE`](LICENSE)):** Built from [`hrydgard/ppsspp`](https://github.com/hrydgard/ppsspp) `v2.0` (`30ac244`) with RG35XX patches and optimizations derived from [`MiaUI-GPU-RG35XX`](https://github.com/miaui-cfw/MiaUI-GPU-RG35XX) (`v3.0.2`) in [`patches/`](patches/) and [`tools/build_ppsspp_core.ps1`](tools/build_ppsspp_core.ps1), modified on `2026-12-24` by `@v3n0m3n0` (GPLv2 §2(a)). Complete corresponding source is available for at least 3 years upon request via [GitHub Issues](https://github.com/v3n0m3n0/RG35XX-Libretro-Cores-Updater/issues) (GPLv2 §3(b)).
+- **MAME 2003 Xtreme Amped (`km_mame2003_xtreme_amped_libretro.so`) — MAME License (Non-Commercial) ([`licenses/LICENSE-MAME.txt`](licenses/LICENSE-MAME.txt)):** Built from [`KMFDManic/mame2003-xtreme`](https://github.com/KMFDManic/mame2003-xtreme) (`9c034c4`, derived from MAME 0.78) with [`patches/mame2003-xtreme-rg35xx-video.patch`](patches/mame2003-xtreme-rg35xx-video.patch) and [`tools/build_mame2003_xtreme_core.ps1`](tools/build_mame2003_xtreme_core.ps1).
+- **FinalBurn Neo (`fbneo_libretro.so`) — FBNeo License (Non-Commercial) ([`licenses/LICENSE-FBNEO.txt`](licenses/LICENSE-FBNEO.txt)):** Built from [`KMFDManic/FBNeo-Xtreme-Amped`](https://github.com/KMFDManic/FBNeo-Xtreme-Amped) (`9dac1c7`, upstream [FinalBurn Neo](https://neo-source.com)) with [`patches/fbneo-xtreme-rg35xx-error-fmt.patch`](patches/fbneo-xtreme-rg35xx-error-fmt.patch) and [`tools/build_fbneo_xtreme_core.ps1`](tools/build_fbneo_xtreme_core.ps1).
+- **Non-Commercial / No ROMs:** No copyrighted ROM images are included. MAME and FBNeo cores are strictly for non-commercial use under their respective licenses.
 - **No Warranty (GPLv2 §§11–12):** Provided as-is, **WITHOUT ANY WARRANTY** of any kind.
-- **Related:** [MiaUI-RG35XX-Unofficial-Update-Pack](https://github.com/v3n0m3n0/MiaUI-RG35XX-Unofficial-Update-Pack).
+- **Related:** [MiaUI-RG35XX-Unofficial-Update-Pack](https://github.com/v3n0m3n0/MiaUI-RG35XX-Unofficial-Update-Pack) · [RG35XX-Extreme-Kernel-Updater](https://github.com/v3n0m3n0/RG35XX-Extreme-Kernel-Updater).
