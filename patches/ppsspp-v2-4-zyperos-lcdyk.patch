@@ -1,0 +1,595 @@
+diff --git a/Common/GPU/OpenGL/thin3d_gl.cpp b/Common/GPU/OpenGL/thin3d_gl.cpp
+index 95b98fd..f316dc6 100644
+--- a/Common/GPU/OpenGL/thin3d_gl.cpp
++++ b/Common/GPU/OpenGL/thin3d_gl.cpp
+@@ -573,7 +573,14 @@ OpenGLContext::OpenGLContext(bool canChangeSwapInterval) : renderManager_(frameT
+ 	caps_.setMaxFrameLatencySupported = true;
+ 	caps_.dualSourceBlend = gl_extensions.ARB_blend_func_extended || gl_extensions.EXT_blend_func_extended;
+ 	caps_.anisoSupported = gl_extensions.EXT_texture_filter_anisotropic;
+-	caps_.framebufferCopySupported = gl_extensions.OES_copy_image || gl_extensions.NV_copy_image || gl_extensions.EXT_copy_image || gl_extensions.ARB_copy_image;
++	// Must match the functions that GLQueueRunner::PerformCopy can call in each build.
++#if !defined(USING_GLES2)
++	caps_.framebufferCopySupported = gl_extensions.ARB_copy_image || gl_extensions.NV_copy_image;
++#elif defined(__ANDROID__)
++	caps_.framebufferCopySupported = gl_extensions.OES_copy_image || gl_extensions.NV_copy_image || gl_extensions.EXT_copy_image;
++#else
++	caps_.framebufferCopySupported = gl_extensions.OES_copy_image && (glCopyImageSubDataOES != nullptr);
++#endif
+ 	caps_.framebufferBlitSupported = gl_extensions.blitFramebuffer || gl_extensions.NV_framebuffer_blit;
+ 	caps_.framebufferDepthBlitSupported = caps_.framebufferBlitSupported;
+ 	caps_.framebufferStencilBlitSupported = caps_.framebufferBlitSupported;
+diff --git a/Core/Compatibility.cpp b/Core/Compatibility.cpp
+index 73b894f..0b88a69 100644
+--- a/Core/Compatibility.cpp
++++ b/Core/Compatibility.cpp
+@@ -39,6 +39,43 @@ void Compatibility::Load(const std::string &gameID) {
+ 	if (ignored_.find("ALL") != ignored_.end())
+ 		return;
+ 
++	// Built-in fallback for heavy 60fps titles (overridable to False in $SAVES_PATH/PSP/SYSTEM/compat.ini)
++	bool limit30Fallback = false;
++	if (ignored_.find("LimitFrameRateTo30") == ignored_.end()) {
++		static const char *const kLimit30Ids[] = {
++			// God of War: Ghost of Sparta (+ demos)
++			"UCUS98737", "UCAS40323", "NPHG00092", "NPEG00044", "NPEG00045",
++			"NPJG00120", "NPUG80508", "UCJS10114", "UCES01401", "UCES01473",
++			"NPEG90035", "NPUG70125", "NPJG90095",
++			// God of War: Chains of Olympus (+ demos)
++			"UCAS40198", "UCUS98653", "UCES00842", "ULJM05438", "ULJM05348",
++			"UCKS45084", "NPUG80325", "NPEG00023", "NPHG00027", "NPHG00028",
++			"NPJH50170", "UCET00844", "UCUS98705", "UCED00971", "UCUS98713",
++			// Grand Theft Auto: Liberty City Stories
++			"ULUS10041", "ULES00151", "ULES00182", "ULJM05255", "ULJM05832",
++			// Grand Theft Auto: Vice City Stories
++			"ULUS10160", "ULES00502", "ULES00503", "ULJM05297", "ULJM05833",
++			// Grand Theft Auto: Chinatown Wars
++			"ULUS10490", "ULES01347", "ULJM05604",
++			// Midnight Club: L.A. Remix
++			"ULUS10383", "ULES01144", "ULJS00180", "ULJS00267", "ULJM05904", "NPJH50440",
++			// Midnight Club 3: DUB Edition
++			"ULUS10021", "ULES00108",
++			// Silent Hill: Origins
++			"ULES00869", "ULUS10285", "ULKS46161", "ULJM05281", "NPJH50051",
++			// Syphon Filter: Logan's Shadow (+ demos/prototype)
++			"UCUS98606", "UCES00710", "NPUG80173", "NPUA80013", "UCUS98704",
++			"NPEG90002", "SYPH04036",
++		};
++		for (const char *id : kLimit30Ids) {
++			if (equalsNoCase(gameID, id)) {
++				flags_.LimitFrameRateTo30 = true;
++				limit30Fallback = true;
++				break;
++			}
++		}
++	}
++
+ 	{
+ 		IniFile compat;
+ 		// This loads from assets.
+@@ -62,6 +99,13 @@ void Compatibility::Load(const std::string &gameID) {
+ 		}
+ 	}
+ 
++	if (limit30Fallback && flags_.LimitFrameRateTo30 && activeList_.find("LimitFrameRateTo30:") == std::string::npos) {
++		if (!activeList_.empty()) {
++			activeList_ += "\n";
++		}
++		activeList_ += "LimitFrameRateTo30: True";
++	}
++
+ 	const int deviceType = System_GetPropertyInt(SYSPROP_DEVICE_TYPE);
+ 	if ((deviceType == DEVICE_TYPE_VR) || g_Config.bForceVR) {
+ 		{
+diff --git a/Core/HLE/sceRtc.cpp b/Core/HLE/sceRtc.cpp
+index 8b0487d..dfd702b 100644
+--- a/Core/HLE/sceRtc.cpp
++++ b/Core/HLE/sceRtc.cpp
+@@ -145,6 +145,16 @@ static void RtcUpdateBaseTicks() {
+ 	rtcBaseTicks = 1000000ULL * rtcBaseTime.tv_sec + rtcBaseTime.tv_usec + rtcMagicOffset;
+ }
+ 
++static u64 clockReadLastTicks = 0;
++static u32 clockReadLastRA = 0;
++static int clockReadStreak = 0;
++
++static void ResetClockReadTracker() {
++	clockReadLastTicks = 0;
++	clockReadLastRA = 0;
++	clockReadStreak = 0;
++}
++
+ void __RtcInit()
+ {
+ 	// This is the base time, the only case we use gettimeofday() for.
+@@ -155,6 +165,7 @@ void __RtcInit()
+ 	rtcBaseTime.tv_usec = 0;
+ 	// Precalculate the current time in microseconds (rtcMagicOffset is offset to 1970.)
+ 	RtcUpdateBaseTicks();
++	ResetClockReadTracker();
+ }
+ 
+ void __RtcDoState(PointerWrap &p)
+@@ -166,6 +177,9 @@ void __RtcDoState(PointerWrap &p)
+ 	Do(p, rtcBaseTime);
+ 	// Update the precalc, pointless to savestate this as it's just based on the other value.
+ 	RtcUpdateBaseTicks();
++	if (p.mode == p.MODE_READ) {
++		ResetClockReadTracker();
++	}
+ }
+ 
+ void __RtcTimeOfDay(PSPTimeval *tv)
+@@ -277,6 +291,24 @@ static u32 sceRtcGetTickResolution()
+ 	return hleLogDebug(Log::sceRtc, 1000000);
+ }
+ 
++// Some games (Dante's Inferno) wait by reading the clock over and over.
++// Let more time pass per read only if the same caller keeps polling tightly.
++static int CyclesForClockRead(int cycles) {
++	constexpr int MAX_CYCLES_BETWEEN = 200;
++	constexpr int MIN_READS = 16;
++
++	const u64 now = CoreTiming::GetTicks(currentMIPS);
++	const u32 ra = currentMIPS->r[MIPS_REG_RA];
++	const bool tight = (ra == clockReadLastRA) && (now >= clockReadLastTicks) && (now - clockReadLastTicks <= MAX_CYCLES_BETWEEN);
++	clockReadStreak = tight ? (clockReadStreak + 1) : 0;
++	if (clockReadStreak >= MIN_READS) {
++		cycles += std::clamp(currentMIPS->downcount - cycles, 0, (int)usToCycles(20));
++	}
++	clockReadLastRA = ra;
++	clockReadLastTicks = now + cycles;
++	return cycles;
++}
++
+ static u32 sceRtcGetCurrentTick(u32 tickPtr)
+ {
+ 	VERBOSE_LOG(Log::sceRtc, "sceRtcGetCurrentTick(%08x)", tickPtr);
+@@ -285,7 +317,7 @@ static u32 sceRtcGetCurrentTick(u32 tickPtr)
+ 	if (Memory::IsValid4AlignedRange(tickPtr, 8)) {
+ 		Memory::WriteUnchecked_U64(curTick, tickPtr);
+ 	}
+-	hleEatCycles(300);
++	hleEatCycles(CyclesForClockRead(300));
+ 	hleReSchedule("rtc current tick");
+ 	return hleNoLog(0);
+ }
+diff --git a/Core/HLE/sceSas.cpp b/Core/HLE/sceSas.cpp
+index 38fc15a..ceabced 100644
+--- a/Core/HLE/sceSas.cpp
++++ b/Core/HLE/sceSas.cpp
+@@ -245,6 +245,8 @@ static u32 sceSasInit(u32 core, u32 grainSize, u32 maxVoices, u32 outputMode, u3
+ 		return hleNoLog(SCE_SAS_ERROR_INVALID_SAMPLE_RATE);
+ 	}
+ 
++	// Drain any queued background mix before resizing mixBuffer/sendBuffer.
++	__SasDrain();
+ 	sas->SetGrainSize(grainSize);
+ 	// Seems like the maxVoices param is actually ignored for all intents and purposes.
+ 	sas->maxVoices = PSP_SAS_VOICES_MAX;
+@@ -268,12 +270,19 @@ static u32 sceSasGetEndFlag(u32 core) {
+ 	return hleLogVerbose(Log::sceSas, endFlag);
+ }
+ 
+-static int delaySasResult(int result) {
++// Must run before enqueueing the mix: voices end during the mix on the SAS thread.
++static int estimateMix() {
++	__SasDrain();
++	return sas->EstimateMixUs();
++}
++
++static int delaySasResult(int result, int mixUs) {
+ 	// The mix runs on the Media Engine, after anything else it's busy with.
+-	const int usec = MEScheduleJob(sas->EstimateMixUs());
++	const int usec = MEScheduleJob(mixUs);
+ 
+ 	// Nothing can wait in an interrupt handler (the wait would go to the idle thread it runs on.)
+ 	if (__IsInInterrupt()) {
++		__SasDrain();
+ 		return result;
+ 	}
+ 
+@@ -298,9 +307,10 @@ static u32 _sceSasCore(u32 core, u32 outAddr) {
+ 		return hleLogError(Log::sceSas, SCE_KERNEL_ERROR_CAN_NOT_WAIT, "dispatch disabled");
+ 	}
+ 
++	const int mixUs = estimateMix();
+ 	__SasEnqueueMix(outAddr);
+ 
+-	return hleLogVerbose(Log::sceSas, delaySasResult(0));
++	return hleLogVerbose(Log::sceSas, delaySasResult(0, mixUs));
+ }
+ 
+ // Another way of running the mixer, the inoutAddr should be both input and output
+@@ -317,9 +327,10 @@ static u32 _sceSasCoreWithMix(u32 core, u32 inoutAddr, int leftVolume, int right
+ 		return hleLogError(Log::sceSas, SCE_KERNEL_ERROR_CAN_NOT_WAIT, "dispatch disabled");
+ 	}
+ 
++	const int mixUs = estimateMix();
+ 	__SasEnqueueMix(inoutAddr, inoutAddr, leftVolume, rightVolume);
+ 
+-	return delaySasResult(hleLogVerbose(Log::sceSas, 0));
++	return delaySasResult(hleLogVerbose(Log::sceSas, 0), mixUs);
+ }
+ 
+ static u32 sceSasSetVoice(u32 core, int voiceNum, u32 vagAddr, int size, int loop) {
+diff --git a/Core/HW/SasAudio.cpp b/Core/HW/SasAudio.cpp
+index 887c086..a63d605 100644
+--- a/Core/HW/SasAudio.cpp
++++ b/Core/HW/SasAudio.cpp
+@@ -17,6 +17,7 @@
+ 
+ #include <algorithm>
+ 
++#include "Common/Math/SIMDHeaders.h"
+ #include "Common/Profiler/Profiler.h"
+ 
+ #include "Common/Serialize/SerializeFuncs.h"
+@@ -142,7 +143,7 @@ void VagDecoder::GetSamples(s16 *outSamples, int numSamples) {
+ 	const u8 *readp = Memory::GetPointerUnchecked(read_);
+ 	const u8 *origp = readp;
+ 
+-	for (int i = 0; i < numSamples; i++) {
++	for (int i = 0; i < numSamples; ) {
+ 		if (curSample == 28) {
+ 			if (loopAtNextBlock_) {
+ 				VERBOSE_LOG(Log::SasMix, "Looping VAG from block %d/%d to %d", curBlock_, numBlocks_, loopStartBlock_);
+@@ -161,7 +162,10 @@ void VagDecoder::GetSamples(s16 *outSamples, int numSamples) {
+ 			}
+ 		}
+ 		_dbg_assert_(curSample < 28);
+-		outSamples[i] = samples[curSample++];
++		const int count = std::min(28 - curSample, numSamples - i);
++		memcpy(outSamples + i, samples + curSample, count * sizeof(s16));
++		curSample += count;
++		i += count;
+ 	}
+ 
+ 	if (readp > origp) {
+@@ -580,6 +584,31 @@ bool SasVoice::HaveSamplesEnded() const {
+ 	}
+ }
+ 
++// Adds a voice to an interleaved stereo buffer. The samples and volumes (up to PSP_SAS_VOL_MAX) fit in 16 bits.
++static void AddScaled(int *out, const s16 *in, int count, int volL, int volR) {
++	int i = 0;
++#if PPSSPP_ARCH(ARM_NEON)
++	for (; i + 8 <= count; i += 8) {
++		const int16x8_t v = vld1q_s16(in + i);
++		const int16x4_t vlo = vget_low_s16(v);
++		const int16x4_t vhi = vget_high_s16(v);
++		int32x4x2_t a = vld2q_s32(out + i * 2);
++		int32x4x2_t b = vld2q_s32(out + i * 2 + 8);
++		a.val[0] = vsraq_n_s32(a.val[0], vmull_n_s16(vlo, (int16_t)volL), 12);
++		a.val[1] = vsraq_n_s32(a.val[1], vmull_n_s16(vlo, (int16_t)volR), 12);
++		b.val[0] = vsraq_n_s32(b.val[0], vmull_n_s16(vhi, (int16_t)volL), 12);
++		b.val[1] = vsraq_n_s32(b.val[1], vmull_n_s16(vhi, (int16_t)volR), 12);
++		vst2q_s32(out + i * 2, a);
++		vst2q_s32(out + i * 2 + 8, b);
++	}
++#endif
++	// Explicit scalar tail for non-multiple-of-8 delay/count.
++	for (; i < count; i++) {
++		out[i * 2] += (in[i] * volL) >> 12;
++		out[i * 2 + 1] += (in[i] * volR) >> 12;
++	}
++}
++
+ void SasInstance::MixVoice(SasVoice &voice) {
+ 	switch (voice.type) {
+ 	case VOICETYPE_VAG:
+@@ -656,13 +685,16 @@ void SasInstance::MixVoice(SasVoice &voice) {
+ 			// Again, we round up by adding (1 << 14) first (*after* multiplying.)
+ 			sample = ((sample * envelopeValue) + (1 << 14)) >> 15;
+ 
+-			// We mix into this 32-bit temp buffer and clip in a second loop
+-			// Ideally, the shift right should be there too but for now I'm concerned about
+-			// not overflowing.
+-			mixBuffer[i * 2] += (sample * voice.volumeLeft) >> 12;
+-			mixBuffer[i * 2 + 1] += (sample * voice.volumeRight) >> 12;
+-			sendBuffer[i * 2] += sample * voice.effectLeft >> 12;
+-			sendBuffer[i * 2 + 1] += sample * voice.effectRight >> 12;
++			voiceSamples_[i] = (s16)sample;
++		}
++
++		// We mix into 32-bit buffers and clip in a second loop.
++		// Ideally, the shift right should be there too but for now I'm concerned about
++		// not overflowing.
++		if (delay < grainSize) {
++			AddScaled(mixBuffer + delay * 2, voiceSamples_ + delay, grainSize - delay, voice.volumeLeft, voice.volumeRight);
++			if (voice.effectLeft || voice.effectRight)
++				AddScaled(sendBuffer + delay * 2, voiceSamples_ + delay, grainSize - delay, voice.effectLeft, voice.effectRight);
+ 		}
+ 
+ 		voice.resampleHist[0] = mixTemp_[tempPos - 2];
+diff --git a/Core/HW/SasAudio.h b/Core/HW/SasAudio.h
+index 01a5580..05765ab 100644
+--- a/Core/HW/SasAudio.h
++++ b/Core/HW/SasAudio.h
+@@ -336,6 +336,7 @@ class SasInstance {
+ private:
+ 	SasReverb reverb_;
+ 	int grainSize = 0;
++	alignas(16) int16_t voiceSamples_[PSP_SAS_MAX_GRAIN];  // One voice after its envelope (4 KB fixed inline, no heap alloc).
+ 	int16_t mixTemp_[PSP_SAS_MAX_GRAIN * 4 + 2 + 16];  // some extra margin for very high pitches.
+ };
+ 
+diff --git a/GPU/Common/SoftwareTransformCommon.cpp b/GPU/Common/SoftwareTransformCommon.cpp
+index 1c69536..93f2d99 100644
+--- a/GPU/Common/SoftwareTransformCommon.cpp
++++ b/GPU/Common/SoftwareTransformCommon.cpp
+@@ -158,6 +158,72 @@ static int SpriteDepalByte(const TransformedVertex &a, const TransformedVertex &
+ 	return (int)(((byte % bytesPerPixel) + bytesPerPixel) % bytesPerPixel);
+ }
+ 
++bool CanTransformUnlit(const DecVtxFormat &fmt) {
++	return fmt.c0fmt == 0 || fmt.c0fmt == DEC_U8_4;
++}
++
++template <bool hasUV, bool hasColor>
++static void TransformUnlitLoop(TransformedVertex *dest, const u8 *decoded, const DecVtxFormat &fmt, int count, const UnlitTransformParams &params) {
++	float world[16]{}, view[16]{}, proj[16];
++	memcpy(world, params.world, 12 * sizeof(float));
++	memcpy(view, params.view, 12 * sizeof(float));
++	memcpy(proj, params.proj, 16 * sizeof(float));
++	const float fogEnd = params.fogEnd, fogSlope = params.fogSlope;
++	const float uScale = params.uScale, vScale = params.vScale;
++	const u32 constColor = params.constColor;
++	const int stride = fmt.stride, uvoff = fmt.uvoff, c0off = fmt.c0off;
++
++	const u8 *src = decoded + fmt.posoff;
++	const u8 *srcUV = decoded + uvoff;
++	const u8 *srcColor = decoded + c0off;
++	for (int i = 0; i < count; i++) {
++		TransformedVertex &vert = dest[i];
++#if defined(_M_SSE) || PPSSPP_ARCH(ARM_NEON)
++		const Vec3f pos(Vec4F32::Load3One((const float *)src).v);
++#else
++		const Vec3f pos((const float *)src);
++#endif
++		const Vec3f viewPos = Vec3ByMatrix43(Vec3ByMatrix43(pos, world), view);
++		const Vec4f clip = Vec3ByMatrix44(viewPos, proj);
++		float uv[2] = {0.0f, 0.0f};
++		if (hasUV) {
++			memcpy(uv, srcUV, sizeof(uv));
++			srcUV += stride;
++		}
++		u32 color = constColor;
++		if (hasColor) {
++			memcpy(&color, srcColor, sizeof(color));
++			srcColor += stride;
++		}
++		memcpy(vert.pos, clip.AsArray(), sizeof(vert.pos));
++		vert.u = uv[0] * uScale;
++		vert.v = uv[1] * vScale;
++		vert.uv_w = 1.0f;
++		vert.fog = (viewPos.z + fogEnd) * fogSlope;
++		vert.color0_32 = color;
++		vert.color1_32 = 0;
++		src += stride;
++	}
++}
++
++void TransformUnlit(TransformedVertex *dest, const u8 *decoded, const DecVtxFormat &fmt, int count, const UnlitTransformParams &params) {
++	const bool hasUV = fmt.uvfmt != 0;
++	const bool hasColor = fmt.c0fmt != 0;
++	if (hasUV) {
++		if (hasColor) {
++			TransformUnlitLoop<true, true>(dest, decoded, fmt, count, params);
++		} else {
++			TransformUnlitLoop<true, false>(dest, decoded, fmt, count, params);
++		}
++	} else {
++		if (hasColor) {
++			TransformUnlitLoop<false, true>(dest, decoded, fmt, count, params);
++		} else {
++			TransformUnlitLoop<false, false>(dest, decoded, fmt, count, params);
++		}
++	}
++}
++
+ SoftwareTransformAction RunSoftwareTransform(SoftwareTransformParams &params, int prim, u32 vertType, const DecVtxFormat &decVtxFormat, int numDecodedVerts, int vertsSize, int vertexCount, u16 *&inds, int indsSize, SoftwareTransformResult *result) {
+ 	// These primitive are not handled.
+ 	_dbg_assert_(prim != GE_PRIM_KEEP_PREVIOUS && prim != GE_PRIM_TRIANGLE_FAN && prim != GE_PRIM_TRIANGLE_STRIP && prim != GE_PRIM_LINE_STRIP);
+@@ -283,8 +349,25 @@ SoftwareTransformAction RunSoftwareTransform(SoftwareTransformParams &params, in
+ 			GECombineMatrices(geMatrix, worldView, gstate.projMatrix);
+ 		}
+ 
++		// Fast path for unlit draws crossing the near plane (e.g., MotorStorm terrain).
++		// Must exclude checkGEDepth rectangles (Mana Khemia 2 fix in v2.0).
++		const bool uvFromVerts = gstate.getUVGenMode() == GE_TEXMAP_TEXTURE_COORDS || gstate.getUVGenMode() == GE_TEXMAP_UNKNOWN;
++		const bool unlit = !gstate.isLightingEnabled() && uvFromVerts && !checkGEDepth && CanTransformUnlit(decVtxFormat);
++		if (unlit) {
++			UnlitTransformParams unlitParams{};
++			unlitParams.world = gstate.worldMatrix;
++			unlitParams.view = gstate.viewMatrix;
++			unlitParams.proj = gstate.projMatrix;
++			unlitParams.fogEnd = fog_end;
++			unlitParams.fogSlope = fog_slope;
++			unlitParams.uScale = widthFactor;
++			unlitParams.vScale = heightFactor;
++			unlitParams.constColor = materialAmbientRGBA.ToRGBA();
++			TransformUnlit(transformed, params.decoded, decVtxFormat, numDecodedVerts, unlitParams);
++		}
++
+ 		// Okay, need to actually perform the full transform.
+-		for (int index = 0; index < numDecodedVerts; index++) {
++		for (int index = unlit ? numDecodedVerts : 0; index < numDecodedVerts; index++) {
+ 			reader.Goto(index);
+ 
+ 			float v[3] = {0, 0, 0};
+diff --git a/GPU/Common/SoftwareTransformCommon.h b/GPU/Common/SoftwareTransformCommon.h
+index dd8ee6b..d57b018 100644
+--- a/GPU/Common/SoftwareTransformCommon.h
++++ b/GPU/Common/SoftwareTransformCommon.h
+@@ -78,6 +78,20 @@ void IndexBufferProvokingLastToFirst(int prim, u16 *inds, int indsSize);
+ // NOTE2: The output is ALWAYS an indexed triangle list, no matter the input primitive.
+ SoftwareTransformAction RunSoftwareTransform(SoftwareTransformParams &params, int prim, u32 vertexType, const DecVtxFormat &decVtxFormat, int numDecodedVerts, int vertsSize, int vertexCount, u16 *&inds, int indsSize, SoftwareTransformResult *result);
+ 
++// Fast transform for unlit draws without texgen or checkGEDepth.
++struct UnlitTransformParams {
++	const float *world;  // 4x3
++	const float *view;   // 4x3
++	const float *proj;   // 4x4
++	float fogEnd;
++	float fogSlope;
++	float uScale;
++	float vScale;
++	u32 constColor;
++};
++bool CanTransformUnlit(const DecVtxFormat &fmt);
++void TransformUnlit(TransformedVertex *dest, const u8 *decoded, const DecVtxFormat &fmt, int count, const UnlitTransformParams &params);
++
+ class DrawEngineCommon;
+ 
+ // Slow. See description in the cpp file.
+diff --git a/libretro/libretro.cpp b/libretro/libretro.cpp
+index 54c91c3..5c2020f 100644
+--- a/libretro/libretro.cpp
++++ b/libretro/libretro.cpp
+@@ -85,16 +85,16 @@
+ #define SAMPLERATE 44100
+ 
+ /* AUDIO output buffer */
+-static struct {
++struct AudioBuffer {
+    int16_t *data;
+    int32_t size;
+    int32_t capacity;
+-} output_audio_buffer = {NULL, 0, 0};
+-// output_audio_buffer is filled by System_AudioPushSamples() on the emu
+-// thread (used with the GL backends, where PSP-side audio pushes arrive
+-// via the GL command queue) and drained + realloc'd on the libretro
+-// thread in retro_run()/init/shutdown — every access must hold this
+-// mutex or a realloc can free the pointer mid-read on the other thread.
++};
++// Double-buffered: System_AudioPushSamples() fills output_audio_buffer on the
++// emu thread, and upload_output_audio_buffer() swaps the two structs under the
++// mutex so audio_batch_cb() runs outside the lock without stalling the emu thread.
++static AudioBuffer output_audio_buffer = {NULL, 0, 0};
++static AudioBuffer drained_audio_buffer = {NULL, 0, 0};
+ static std::mutex output_audio_buffer_mutex;
+ 
+ // Calculated swap interval is 'stable' if the same
+@@ -152,21 +152,21 @@ namespace Libretro
+    static s64 runTicksLast = 0;
+ 
+    // Must be called with output_audio_buffer_mutex held.
+-   static bool ensure_output_audio_buffer_capacity(int32_t capacity)
++   static bool ensure_audio_buffer_capacity(AudioBuffer &b, int32_t capacity)
+    {
+-      if (capacity <= output_audio_buffer.capacity) {
++      if (capacity <= b.capacity) {
+          return true;
+       }
+ 
+-      int16_t *data = (int16_t*)realloc(output_audio_buffer.data, capacity * sizeof(*output_audio_buffer.data));
++      int16_t *data = (int16_t*)realloc(b.data, capacity * sizeof(*b.data));
+       if (!data) {
+          // Keep the old buffer, drop the new samples.
+          if (log_cb)
+             log_cb(RETRO_LOG_ERROR, "Failed to grow output audio buffer to %d samples\n", capacity);
+          return false;
+       }
+-      output_audio_buffer.data = data;
+-      output_audio_buffer.capacity = capacity;
++      b.data = data;
++      b.capacity = capacity;
+       if (log_cb)
+          log_cb(RETRO_LOG_DEBUG, "Output audio buffer capacity set to %d\n", capacity);
+       return true;
+@@ -175,27 +175,31 @@ namespace Libretro
+    static void init_output_audio_buffer(int32_t capacity)
+    {
+       std::lock_guard<std::mutex> lock(output_audio_buffer_mutex);
+-      output_audio_buffer.data = NULL;
+-      output_audio_buffer.size = 0;
+-      output_audio_buffer.capacity = 0;
+-      ensure_output_audio_buffer_capacity(capacity);
++      output_audio_buffer = {NULL, 0, 0};
++      drained_audio_buffer = {NULL, 0, 0};
++      ensure_audio_buffer_capacity(output_audio_buffer, capacity);
++      ensure_audio_buffer_capacity(drained_audio_buffer, capacity);
+    }
+ 
+    static void free_output_audio_buffer()
+    {
+       std::lock_guard<std::mutex> lock(output_audio_buffer_mutex);
+       free(output_audio_buffer.data);
+-      output_audio_buffer.data = NULL;
+-      output_audio_buffer.size = 0;
+-      output_audio_buffer.capacity = 0;
++      free(drained_audio_buffer.data);
++      output_audio_buffer = {NULL, 0, 0};
++      drained_audio_buffer = {NULL, 0, 0};
+    }
+ 
+    static void upload_output_audio_buffer()
+    {
+-      std::lock_guard<std::mutex> lock(output_audio_buffer_mutex);
+-      if (output_audio_buffer.data && output_audio_buffer.size > 0)
+-         audio_batch_cb(output_audio_buffer.data, output_audio_buffer.size / 2);
+-      output_audio_buffer.size = 0;
++      {
++         std::lock_guard<std::mutex> lock(output_audio_buffer_mutex);
++         std::swap(output_audio_buffer, drained_audio_buffer);
++         output_audio_buffer.size = 0;
++      }
++      if (drained_audio_buffer.data && drained_audio_buffer.size > 0)
++         audio_batch_cb(drained_audio_buffer.data, drained_audio_buffer.size / 2);
++      drained_audio_buffer.size = 0;
+    }
+ 
+ 
+@@ -880,6 +884,17 @@ static void check_variables(CoreParameter &coreParam)
+          g_Config.iBloomHack = 3;
+    }
+ 
++   var.key = "ppsspp_limit_framerate_to_30";
++   if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
++   {
++      if (!strcmp(var.value, "always"))
++         g_Config.iLimitFrameRateTo30 = (int)FrameRateLimit30::ALWAYS;
++      else if (!strcmp(var.value, "off"))
++         g_Config.iLimitFrameRateTo30 = (int)FrameRateLimit30::OFF;
++      else
++         g_Config.iLimitFrameRateTo30 = (int)FrameRateLimit30::AUTO;
++   }
++
+    var.key = "ppsspp_texture_scaling_type";
+    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+    {
+@@ -2200,7 +2215,7 @@ void System_AudioPushSamples(const int32_t *audio, int numSamples, float volume)
+ 
+    int32_t values = numSamples * 2; // stereo
+    if (output_audio_buffer.capacity - output_audio_buffer.size < values) {
+-      if (!ensure_output_audio_buffer_capacity((int32_t)((output_audio_buffer.capacity + values) * 1.5f)))
++      if (!ensure_audio_buffer_capacity(output_audio_buffer, (int32_t)((output_audio_buffer.capacity + values) * 1.5f)))
+          return;
+    }
+ 
+diff --git a/libretro/libretro_core_options.h b/libretro/libretro_core_options.h
+index 86b3158..adf9f93 100644
+--- a/libretro/libretro_core_options.h
++++ b/libretro/libretro_core_options.h
+@@ -584,6 +584,21 @@ struct retro_core_option_v2_definition option_defs_us[] = {
+       },
+       "disabled"
+    },
++   {
++      "ppsspp_limit_framerate_to_30",
++      "Limit Framerate to 30 FPS",
++      NULL,
++      "Limits demanding games (or all games) to 30 FPS to avoid slow motion on low-end hardware.",
++      NULL,
++      "hacks",
++      {
++         { "auto",   "Auto (compat list)" },
++         { "always", "Always" },
++         { "off",    "Off" },
++         { NULL, NULL },
++      },
++      "auto"
++   },
+    {
+       "ppsspp_texture_scaling_type",
+       "Texture Upscale Type",

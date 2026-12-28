@@ -1,0 +1,21 @@
+mednafen_vb (libretro/beetle-vb-libretro d5ae54c): the picture's rows no
+longer 4096 bytes apart, which made every pixel of it a cache miss.
+
+16 pixels more make the pitch 4160 bytes, an odd number of 64-byte lines, so
+the rows spread over all cache sets on Cortex-A9.
+
+--- a/libretro.cpp
++++ b/libretro.cpp
+@@ -720,7 +720,11 @@
+ #define MEDNAFEN_CORE_GEOMETRY_MAX_H (224 * 2)
+ #define MEDNAFEN_CORE_GEOMETRY_ASPECT_RATIO (12.0 / 7.0)
+ /* The widest 3D mode, so a mode chosen at run time fits. */
+-#define FB_WIDTH MEDNAFEN_CORE_GEOMETRY_MAX_W
++/* The rows' pitch: 16 pixels wider than the widest picture, so never 4096
++ * bytes. The display is written column by column, one pixel a row, and rows
++ * 4096 bytes apart share one set of a small CPU's cache: every pixel written
++ * was a miss. */
++#define FB_WIDTH (MEDNAFEN_CORE_GEOMETRY_MAX_W + 16)
+ #define FB_HEIGHT 224 * 2
+ 
+ 

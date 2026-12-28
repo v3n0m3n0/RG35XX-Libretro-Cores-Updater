@@ -1,0 +1,13 @@
+diff --git a/Core/HLE/sceDisplay.cpp b/Core/HLE/sceDisplay.cpp
+--- a/Core/HLE/sceDisplay.cpp
++++ b/Core/HLE/sceDisplay.cpp
+@@ -855,7 +855,8 @@
+ 	// non-buffered rendering. The interaction with frame skipping seems to need
+ 	// some work.
+ 	// But, let's flip at least once every 10 vblanks, to update fps, etc.
+-	const bool noRecentFlip = !g_Config.bSkipBufferEffects && numVBlanksSinceFlip >= 10;
++	const int noRecentLimit = g_Config.bRenderDuplicateFrames ? 10 : 3;
++	const bool noRecentFlip = !g_Config.bSkipBufferEffects && numVBlanksSinceFlip >= noRecentLimit;
+ 	// Also let's always flip for animated shaders.
+ 	bool postEffectRequiresFlip = false;
+ 

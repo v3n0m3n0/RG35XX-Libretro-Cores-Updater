@@ -1,0 +1,42 @@
+diff --git a/libretro/libretro.cpp b/libretro/libretro.cpp
+index 54c91c3..9a82b41 100644
+--- a/libretro/libretro.cpp
++++ b/libretro/libretro.cpp
+@@ -1263,6 +1263,7 @@ bool retro_load_game(const struct retro_game_info *game)
+       { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R, "R" },
+       { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_SELECT, "Select" },
+       { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_START, "Start" },
++      { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L2, "D-Pad Hold" },
+       { 0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_X, "Right Analog X" },
+       { 0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_Y, "Right Analog Y" },
+       { 0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_LEFT, RETRO_DEVICE_ID_ANALOG_X, "Left Analog X" },
+@@ -1744,14 +1745,17 @@ static void retro_input(void) {
+       ret = input_state_cb(0, RETRO_DEVICE_JOYPAD,
+          0, RETRO_DEVICE_ID_JOYPAD_MASK);
+    } else {
+-      for (i = RETRO_DEVICE_ID_JOYPAD_B; i <= RETRO_DEVICE_ID_JOYPAD_R; i++)
++      for (i = RETRO_DEVICE_ID_JOYPAD_B; i <= RETRO_DEVICE_ID_JOYPAD_L2; i++)
+          if (input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, i))
+             ret |= (1 << i);
+    }
+ 
+-   // D-Pad mode: in "Stick" the D-Pad no longer reaches the game as the D-Pad.
++   // D-Pad mode: in "Stick" the D-Pad drives the left stick unless L2 ("D-Pad Hold")
++   // is held, which temporarily routes the D-Pad to the PSP D-Pad (e.g. GTA weapons/radio).
+    const int16_t dpad = ret;
+-   if (dpad_mode == DPAD_MODE_STICK)
++   const bool l2_dpad_hold = (dpad_mode == DPAD_MODE_STICK)
++      && !!(ret & (1 << RETRO_DEVICE_ID_JOYPAD_L2));
++   if (dpad_mode == DPAD_MODE_STICK && !l2_dpad_hold)
+       ret &= ~((1 << RETRO_DEVICE_ID_JOYPAD_UP) | (1 << RETRO_DEVICE_ID_JOYPAD_DOWN) |
+                (1 << RETRO_DEVICE_ID_JOYPAD_LEFT) | (1 << RETRO_DEVICE_ID_JOYPAD_RIGHT));
+ 
+@@ -1772,7 +1776,7 @@ static void retro_input(void) {
+    float y_right = input_state_cb(0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_Y) / -32767.0f;
+ 
+    /* D-Pad as the left stick, for devices without one: only while the real stick is neutral. */
+-   if (dpad_mode != DPAD_MODE_DPAD && x_left == 0.0f && y_left == 0.0f) {
++   if (dpad_mode != DPAD_MODE_DPAD && !l2_dpad_hold && x_left == 0.0f && y_left == 0.0f) {
+       const int dx = !!(dpad & (1 << RETRO_DEVICE_ID_JOYPAD_RIGHT)) - !!(dpad & (1 << RETRO_DEVICE_ID_JOYPAD_LEFT));
+       const int dy = !!(dpad & (1 << RETRO_DEVICE_ID_JOYPAD_UP))    - !!(dpad & (1 << RETRO_DEVICE_ID_JOYPAD_DOWN));
+       const float mag = (dx && dy) ? 0.70710678f : 1.0f;

@@ -1,0 +1,1730 @@
+diff --git a/Makefile b/Makefile
+index 000a01d..2886f4b 100644
+--- a/Makefile
++++ b/Makefile
+@@ -241,7 +241,25 @@ else ifneq (,$(findstring unix,$(platform)))
+ 
+    endif
+    
+-   # ODROIDs
++   # Anbernic RG35XX OG (Actions S500/ATM7039 Cortex-A9 + PowerVR SGX544MP GLES 2.0)
++else ifeq ($(platform), rg35xx)
++	TARGET := $(TARGET_NAME)_libretro.so
++	fpic := -fPIC
++	LDFLAGS += -shared -Wl,--version-script=$(LIBRETRO_DIR)/link.T -Wl,--no-undefined
++	PLATFORM_EXT := unix
++	WITH_DYNAREC = arm
++	HAVE_NEON = 1
++	HAVE_THR_AL = 1
++	GLES = 1
++	GL_LIB := -lGLESv2
++	CFLAGS += -marm -mcpu=cortex-a9 -mtune=cortex-a9 -mfpu=neon -mfloat-abi=hard
++	CXXFLAGS += -marm -mcpu=cortex-a9 -mtune=cortex-a9 -mfpu=neon -mfloat-abi=hard
++	CPUFLAGS += -DNO_ASM -DARM -D__arm__ -DARM_ASM -D__NEON_OPT -DNOSSE -DRG35XX_GLES2
++	CFLAGS += -O3 -fno-strict-aliasing
++	CXXFLAGS += -O3 -fno-strict-aliasing
++	LIBS += -lm -lpthread -ldl
++
++# ODROIDs
+    ifneq (,$(findstring odroid,$(platform)))
+       BOARD ?= $(shell cat /proc/cpuinfo | grep -i odroid | awk '{print $$3}')
+       GLES = 1
+@@ -1066,6 +1084,9 @@ ifneq (,$(findstring msvc,$(platform)))
+    CPUOPTS += -O2
+ else ifeq ($(platform), emscripten)
+    CPUOPTS += -O3
++else ifeq ($(platform), rg35xx)
++   # Never use -Ofast / -ffast-math on N64 FPU (breaks NaN checks)
++   CPUOPTS += -O3
+ else ifneq ($(SANITIZER),)
+ 	# what a sanitizer finds does not need -Ofast, and -Ofast takes far longer
+ 	CPUOPTS += -O1
+@@ -1077,10 +1098,12 @@ ifneq ($(findstring Darwin,$(UNAME)),)
+    CPUOPTS += -flto
+ else ifeq ($(findstring msvc,$(platform)),)
+ ifneq ($(platform), emscripten)
++ifneq ($(platform), rg35xx)
+ ifneq ($(shell $(CC) -v 2>&1 | grep -c "clang"),1)
+    CPUOPTS += -fipa-pta
+ endif
+ endif
++endif
+ endif
+ 
+ 
+diff --git a/Makefile.common b/Makefile.common
+index f3a0d09..4942216 100644
+--- a/Makefile.common
++++ b/Makefile.common
+@@ -315,6 +315,7 @@ endif
+ 
+ ifeq ($(HAVE_OPENGL),1)
+ SOURCES_C += $(LIBRETRO_DIR)/glsm/glsm.c \
++				 $(LIBRETRO_DIR)/shader_bincache_es2.c \
+ 				 $(LIBRETRO_DIR)/aleck64_e90_gl.c
+ endif
+ 
+diff --git a/libretro/glsm/glsm.c b/libretro/glsm/glsm.c
+index 9e196e8..b6576b6 100644
+--- a/libretro/glsm/glsm.c
++++ b/libretro/glsm/glsm.c
+@@ -77,7 +77,9 @@ PFNGLCOPYIMAGESUBDATAPROC m_glCopyImageSubData;
+ 
+ /* the uniform values cached: programs and locations past these go
+  * straight to GL */
+-#define GLSM_UNIFORM_PROGRAMS  4096
++#define GLSM_UNIFORM_HASH_SIZE 1024u
++#define GLSM_UNIFORM_EMPTY     0u
++#define GLSM_UNIFORM_TOMBSTONE (~0u)
+ #define GLSM_UNIFORM_LOCATIONS 64
+ 
+ 
+@@ -219,30 +221,88 @@ static struct gl_cached_state gl_state;
+ 
+ /* each program's uniform values, allocated as it first sets one; all 0,
+  * as GL leaves them when a program links */
+-static struct gl_program_uniforms *program_uniforms[GLSM_UNIFORM_PROGRAMS];
++struct gl_program_uniform_entry
++{
++   GLuint key;
++   struct gl_program_uniforms *uniforms;
++};
++static struct gl_program_uniform_entry program_uniforms[GLSM_UNIFORM_HASH_SIZE];
++
++static void glsm_uniforms_clear(void)
++{
++   unsigned i;
++   for (i = 0; i < GLSM_UNIFORM_HASH_SIZE; i++)
++   {
++      free(program_uniforms[i].uniforms);
++      program_uniforms[i].uniforms = NULL;
++      program_uniforms[i].key = GLSM_UNIFORM_EMPTY;
++   }
++}
+ 
+-static void glsm_uniforms_forget(GLuint program)
++void glsm_uniforms_forget(GLuint program)
+ {
+-   if (program < GLSM_UNIFORM_PROGRAMS && program_uniforms[program])
++   unsigned idx, probe;
++   if (program == GLSM_UNIFORM_EMPTY || program == GLSM_UNIFORM_TOMBSTONE)
++      return;
++   idx = (program * 2654435761u) & (GLSM_UNIFORM_HASH_SIZE - 1u);
++   for (probe = 0; probe < GLSM_UNIFORM_HASH_SIZE; probe++)
+    {
+-      free(program_uniforms[program]);
+-      program_uniforms[program] = NULL;
++      struct gl_program_uniform_entry *e = &program_uniforms[(idx + probe) & (GLSM_UNIFORM_HASH_SIZE - 1u)];
++      if (e->key == GLSM_UNIFORM_EMPTY)
++         return;
++      if (e->key == program)
++      {
++         free(e->uniforms);
++         e->uniforms = NULL;
++         e->key = GLSM_UNIFORM_TOMBSTONE;
++         return;
++      }
+    }
+ }
+ 
+ /* The cached values of a uniform of the program in use, or NULL where the
+- * cache has no slot for it: location -1 (a uniform the program does not
+- * have, which GL ignores), or a location or program past the cache. */
++ * cache has no slot for it: supports PowerVR GL IDs >= 70001. */
+ static struct gl_program_uniforms *glsm_uniform_slot(GLint location)
+ {
+    const GLuint program = gl_state.program;
++   unsigned idx, probe;
++   struct gl_program_uniform_entry *first_tomb = NULL;
+    if (location < 0 || location >= GLSM_UNIFORM_LOCATIONS
+-         || program == 0 || program >= GLSM_UNIFORM_PROGRAMS)
++         || program == GLSM_UNIFORM_EMPTY || program == GLSM_UNIFORM_TOMBSTONE)
+       return NULL;
+-   if (!program_uniforms[program])
+-      program_uniforms[program] = (struct gl_program_uniforms*)
++   idx = (program * 2654435761u) & (GLSM_UNIFORM_HASH_SIZE - 1u);
++   for (probe = 0; probe < GLSM_UNIFORM_HASH_SIZE; probe++)
++   {
++      struct gl_program_uniform_entry *e = &program_uniforms[(idx + probe) & (GLSM_UNIFORM_HASH_SIZE - 1u)];
++      if (e->key == program)
++         return e->uniforms ? &e->uniforms[location] : NULL;
++      if (e->key == GLSM_UNIFORM_TOMBSTONE)
++      {
++         if (!first_tomb)
++            first_tomb = e;
++         continue;
++      }
++      if (e->key == GLSM_UNIFORM_EMPTY)
++      {
++         struct gl_program_uniform_entry *dst = first_tomb ? first_tomb : e;
++         dst->uniforms = (struct gl_program_uniforms*)
++            calloc(GLSM_UNIFORM_LOCATIONS, sizeof(struct gl_program_uniforms));
++         if (!dst->uniforms)
++            return NULL;
++         dst->key = program;
++         return &dst->uniforms[location];
++      }
++   }
++   if (first_tomb)
++   {
++      first_tomb->uniforms = (struct gl_program_uniforms*)
+          calloc(GLSM_UNIFORM_LOCATIONS, sizeof(struct gl_program_uniforms));
+-   return program_uniforms[program] ? &program_uniforms[program][location] : NULL;
++      if (!first_tomb->uniforms)
++         return NULL;
++      first_tomb->key = program;
++      return &first_tomb->uniforms[location];
++   }
++   return NULL;
+ }
+ /* a few framebuffers at a time: a list, searched */
+ static struct gl_framebuffers *fb_records;
+@@ -2723,8 +2783,7 @@ static void glsm_state_setup(void)
+ #endif
+ 
+    /* the programs named were the old context's */
+-   for (i = 0; i < GLSM_UNIFORM_PROGRAMS; i++)
+-      glsm_uniforms_forget(i);
++   glsm_uniforms_clear();
+ 
+    enablei  = (glsm_enablei_t)glsm_get_proc_address("glEnablei");
+    disablei = (glsm_enablei_t)glsm_get_proc_address("glDisablei");
+@@ -2869,6 +2928,158 @@ static void glsm_state_setup(void)
+ #define GLSM_BLIT_AVAILABLE (glBlitFramebuffer != NULL)
+ #endif
+ 
++
++#ifdef RG35XX_GLES2
++static GLuint dt_quad_prog = 0;
++static GLint  dt_quad_tex_loc = -1;
++
++static void glsm_dt_quad_free(void)
++{
++   if (dt_quad_prog)
++   {
++      glDeleteProgram(dt_quad_prog);
++      dt_quad_prog = 0;
++      dt_quad_tex_loc = -1;
++   }
++}
++
++static bool glsm_dt_quad_init(void)
++{
++   static const char *vs_src =
++      "attribute vec2 aPos;\n"
++      "attribute vec2 aUv;\n"
++      "varying vec2 vUv;\n"
++      "void main(){ vUv = aUv; gl_Position = vec4(aPos, 0.0, 1.0); }\n";
++   static const char *fs_src =
++      "precision mediump float;\n"
++      "uniform sampler2D uTex;\n"
++      "varying vec2 vUv;\n"
++      "void main(){ gl_FragColor = texture2D(uTex, vUv); }\n";
++   GLuint vs, fs;
++   GLint ok = 0;
++   if (dt_quad_prog)
++      return true;
++   vs = glCreateShader(GL_VERTEX_SHADER);
++   glShaderSource(vs, 1, &vs_src, NULL);
++   glCompileShader(vs);
++   fs = glCreateShader(GL_FRAGMENT_SHADER);
++   glShaderSource(fs, 1, &fs_src, NULL);
++   glCompileShader(fs);
++   dt_quad_prog = glCreateProgram();
++   glAttachShader(dt_quad_prog, vs);
++   glAttachShader(dt_quad_prog, fs);
++   glBindAttribLocation(dt_quad_prog, 0, "aPos");
++   glBindAttribLocation(dt_quad_prog, 1, "aUv");
++   glLinkProgram(dt_quad_prog);
++   glDeleteShader(vs);
++   glDeleteShader(fs);
++   glGetProgramiv(dt_quad_prog, GL_LINK_STATUS, &ok);
++   if (!ok)
++   {
++      glDeleteProgram(dt_quad_prog);
++      dt_quad_prog = 0;
++      return false;
++   }
++   dt_quad_tex_loc = glGetUniformLocation(dt_quad_prog, "uTex");
++   return true;
++}
++
++static void glsm_draw_target_blit_quad(GLuint src_tex, GLuint dst_fbo, unsigned w, unsigned h, bool save_state)
++{
++   static const GLfloat verts[8] = { -1.f, -1.f,  1.f, -1.f, -1.f,  1.f,  1.f,  1.f };
++   static const GLfloat uvs[8]   = {  0.f,  0.f,  1.f,  0.f,  0.f,  1.f,  1.f,  1.f };
++   GLint prev_prog = 0, prev_ab = 0, prev_active = GL_TEXTURE0, prev_tex = 0, prev_vp[4] = {0,0,0,0};
++   GLboolean prev_cmask[4] = {1,1,1,1}, prev_dmask = 1;
++   GLboolean prev_scissor = 0, prev_depth = 0, prev_blend = 0, prev_cull = 0, prev_stencil = 0;
++   GLint prev_en[2] = {0,0}, prev_size[2] = {4,4}, prev_type[2] = {GL_FLOAT,GL_FLOAT}, prev_norm[2] = {0,0}, prev_stride[2] = {0,0};
++   GLint prev_vbuf[2] = {0,0};
++   void *prev_ptr[2] = {NULL,NULL};
++   int i;
++
++   if (!glsm_dt_quad_init())
++      return;
++
++   if (save_state)
++   {
++      glGetIntegerv(GL_CURRENT_PROGRAM, &prev_prog);
++      glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prev_ab);
++      glGetIntegerv(GL_ACTIVE_TEXTURE, &prev_active);
++      glActiveTexture(GL_TEXTURE0);
++      glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
++      glGetIntegerv(GL_VIEWPORT, prev_vp);
++      glGetBooleanv(GL_COLOR_WRITEMASK, prev_cmask);
++      glGetBooleanv(GL_DEPTH_WRITEMASK, &prev_dmask);
++      prev_scissor = glIsEnabled(GL_SCISSOR_TEST);
++      prev_depth   = glIsEnabled(GL_DEPTH_TEST);
++      prev_blend   = glIsEnabled(GL_BLEND);
++      prev_cull    = glIsEnabled(GL_CULL_FACE);
++      prev_stencil = glIsEnabled(GL_STENCIL_TEST);
++      for (i = 0; i < 2; i++)
++      {
++         glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &prev_en[i]);
++         glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_SIZE, &prev_size[i]);
++         glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_TYPE, &prev_type[i]);
++         glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_NORMALIZED, &prev_norm[i]);
++         glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &prev_stride[i]);
++         glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &prev_vbuf[i]);
++         glGetVertexAttribPointerv(i, GL_VERTEX_ATTRIB_ARRAY_POINTER, &prev_ptr[i]);
++      }
++   }
++
++   glBindFramebuffer(GL_FRAMEBUFFER, dst_fbo);
++   glViewport(0, 0, (GLsizei)w, (GLsizei)h);
++   glDisable(GL_SCISSOR_TEST);
++   glDisable(GL_DEPTH_TEST);
++   glDisable(GL_BLEND);
++   glDisable(GL_CULL_FACE);
++   glDisable(GL_STENCIL_TEST);
++   glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++   glDepthMask(GL_FALSE);
++
++   glUseProgram(dt_quad_prog);
++   glActiveTexture(GL_TEXTURE0);
++   glBindTexture(GL_TEXTURE_2D, src_tex);
++   glUniform1i(dt_quad_tex_loc, 0);
++   glBindBuffer(GL_ARRAY_BUFFER, 0);
++   glEnableVertexAttribArray(0);
++   glEnableVertexAttribArray(1);
++   glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, verts);
++   glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 0, uvs);
++   glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
++
++   if (save_state)
++   {
++      for (i = 0; i < 2; i++)
++      {
++         glBindBuffer(GL_ARRAY_BUFFER, (GLuint)prev_vbuf[i]);
++         glVertexAttribPointer(i, prev_size[i], (GLenum)prev_type[i], (GLboolean)prev_norm[i], prev_stride[i], prev_ptr[i]);
++         if (prev_en[i]) glEnableVertexAttribArray(i);
++         else            glDisableVertexAttribArray(i);
++      }
++      glBindBuffer(GL_ARRAY_BUFFER, (GLuint)prev_ab);
++      glBindTexture(GL_TEXTURE_2D, (GLuint)prev_tex);
++      glActiveTexture((GLenum)prev_active);
++      glUseProgram((GLuint)prev_prog);
++      glViewport(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
++      glColorMask(prev_cmask[0], prev_cmask[1], prev_cmask[2], prev_cmask[3]);
++      glDepthMask(prev_dmask);
++      if (prev_scissor) glEnable(GL_SCISSOR_TEST);
++      if (prev_depth)   glEnable(GL_DEPTH_TEST);
++      if (prev_blend)   glEnable(GL_BLEND);
++      if (prev_cull)    glEnable(GL_CULL_FACE);
++      if (prev_stencil) glEnable(GL_STENCIL_TEST);
++   }
++   else
++   {
++      glDisableVertexAttribArray(0);
++      glDisableVertexAttribArray(1);
++      glBindTexture(GL_TEXTURE_2D, 0);
++      glUseProgram(0);
++      glDepthMask(GL_TRUE);
++   }
++}
++#endif
++
+ static void glsm_draw_target_free(void)
+ {
+    if (draw_fbo)
+@@ -2883,6 +3094,9 @@ static void glsm_draw_target_free(void)
+       glDeleteTextures(1, &front_color);
+    if (draw_depth)
+       glDeleteRenderbuffers(1, &draw_depth);
++#ifdef RG35XX_GLES2
++   glsm_dt_quad_free();
++#endif
+    draw_fbo    = 0;
+    draw_color  = 0;
+    draw_depth  = 0;
+@@ -2902,6 +3116,8 @@ static GLuint glsm_colour_texture(unsigned w, unsigned h)
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)w, (GLsizei)h,
+          0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    return tex;
+@@ -3020,6 +3236,11 @@ void glsm_draw_target_present(void)
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gl_state.framebuf[0].location);
+    if (scissor_on)
+       glEnable(gl_state.cap_translate[SGL_SCISSOR_TEST]);
++#elif defined(RG35XX_GLES2)
++   /* PowerVR SGX544MP: textured quad avoids CPU readback in glCopyTexSubImage2D */
++   (void)prev_tex;
++   glsm_draw_target_blit_quad(draw_color, front_fbo, draw_w, draw_h, true);
++   glBindFramebuffer(GL_FRAMEBUFFER, gl_state.framebuf[0].location);
+ #else
+    /* GLES 2 has no blit: a copy into the front texture */
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
+@@ -3050,6 +3271,11 @@ bool glsm_draw_target_show(void)
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, frontend_framebuffer);
+    glBlitFramebuffer(0, 0, (GLint)draw_w, (GLint)draw_h,
+          0, 0, (GLint)draw_w, (GLint)draw_h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
++#elif defined(RG35XX_GLES2)
++   /* PowerVR SGX544MP: textured quad into frontend framebuffer (zero CPU readback) */
++   (void)type;
++   (void)tex;
++   glsm_draw_target_blit_quad(front_color, frontend_framebuffer, draw_w, draw_h, false);
+ #else
+    /* GLES 2: a copy into the texture the frontend's framebuffer draws to */
+    glBindFramebuffer(GL_FRAMEBUFFER, frontend_framebuffer);
+@@ -3357,8 +3583,7 @@ static bool glsm_state_ctx_destroy(void *data)
+ {
+    unsigned i;
+    /* the context's objects are gone: so is what glsm knew of them */
+-   for (i = 0; i < GLSM_UNIFORM_PROGRAMS; i++)
+-      glsm_uniforms_forget(i);
++   glsm_uniforms_clear();
+    free(fb_records);
+    fb_records = NULL;
+    fb_count   = 0;
+diff --git a/libretro/glsm/glsm.h b/libretro/glsm/glsm.h
+index 2017a03..8f5db09 100644
+--- a/libretro/glsm/glsm.h
++++ b/libretro/glsm/glsm.h
+@@ -140,6 +140,7 @@ bool glsm_context_is_core(void);
+ void glsm_draw_target(unsigned width, unsigned height);
+ void glsm_draw_target_present(void);
+ bool glsm_draw_target_show(void);
++void glsm_uniforms_forget(GLuint program);
+ 
+ /* While set, deleting GL objects does nothing: for tearing down a
+  * renderer whose context was lost, after GLSM_CTL_STATE_CONTEXT_RESET,
+diff --git a/libretro/libretro.c b/libretro/libretro.c
+index 50888aa..9618425 100644
+--- a/libretro/libretro.c
++++ b/libretro/libretro.c
+@@ -331,6 +331,7 @@ int astick_snap_active                    = 0;
+ int astick_snap_max_angle                 = 15;
+ int astick_snap_min_displacement_percent  = 70;
+ int astick_sensitivity                    = 100;
++int dpad_stick_mode                       = 0;
+ int first_time                            = 1;
+ static bool frame_latched                 = false; /* a renderer finished a frame this slice */
+ 
+@@ -1614,7 +1615,11 @@ static void reinit_gfx_plugin(void)
+          * until then goes into the target the frames after it use, to be
+          * shown by the first retro_run: a program may draw once and stop. */
+         bool bound;
++#ifdef HAVE_GLIDEN64
+         first_field_kept = VRMode == VR_MODE_OFF;
++#else
++        first_field_kept = true;
++#endif
+         bound            = (gfx_plugin == GFX_GLIDE64 || gfx_plugin == GFX_GLN64
+               || gfx_plugin == GFX_RICE || (gfx_plugin == GFX_GLIDEN64 && first_field_kept)) && glsm_enter();
+ #endif
+@@ -3027,6 +3032,17 @@ void update_variables(bool startup)
+ 	  goldeneye_tlb_hack = 1;
+ 	  if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &ddvar) && ddvar.value)
+ 		  goldeneye_tlb_hack = !strcmp(ddvar.value, "enabled");
++
++	  /* Startup only: baked into dynarec blocks at init_device. */
++	  ddvar.key = "parallel-n64-countperop";
++	  ddvar.value = NULL;
++	  CountPerOp = 0;
++	  if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &ddvar) && ddvar.value)
++	  {
++		  if (!strcmp(ddvar.value, "1"))      CountPerOp = 1;
++		  else if (!strcmp(ddvar.value, "2")) CountPerOp = 2;
++		  else if (!strcmp(ddvar.value, "3")) CountPerOp = 3;
++	  }
+   }
+ 
+ #if defined(HAVE_PARALLEL)
+@@ -3180,26 +3196,36 @@ void update_variables(bool startup)
+ 
+    var.key   = "parallel-n64-screensize";
+    var.value = NULL;
+-
+-   if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+    {
+-      /* TODO/FIXME - hack - force screen width and height back to 640x480 in case
+-       * we change it with Angrylion. If we ever want to support variable resolution sizes in Angrylion
+-       * then we need to drop this. */
+-      if (
++      uint32_t prev_w = screen_width, prev_h = screen_height;
++      if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
++      {
++         /* TODO/FIXME - hack - force screen width and height back to 640x480 in case
++          * we change it with Angrylion. If we ever want to support variable resolution sizes in Angrylion
++          * then we need to drop this. */
++         if (
+ #ifdef HAVE_THR_AL
+-            gfx_plugin == GFX_ANGRYLION || 
++               gfx_plugin == GFX_ANGRYLION || 
+ #endif
+-            sscanf(var.value ? var.value : "640x480", "%dx%d", &screen_width, &screen_height) != 2)
++               sscanf(var.value ? var.value : "640x480", "%dx%d", &screen_width, &screen_height) != 2)
++         {
++            screen_width  = 640;
++            screen_height = 480;
++         }
++      }
++      else
+       {
+          screen_width  = 640;
+          screen_height = 480;
+       }
+-   }
+-   else
+-   {
+-      screen_width  = 640;
+-      screen_height = 480;
++#ifdef HAVE_RICE
++      if (!startup && gfx_plugin == GFX_RICE && (screen_width != prev_w || screen_height != prev_h))
++      {
++         extern void riceResizeDisplay(unsigned width, unsigned height);
++         riceResizeDisplay(screen_width, screen_height);
++         reinit_screen = true;
++      }
++#endif
+    }
+ 
+ #ifdef HAVE_GLIDE64
+@@ -3555,6 +3581,18 @@ void update_variables(bool startup)
+    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+       astick_sensitivity = atoi(var.value);
+ 
++   var.key = "parallel-n64-dpad-stick";
++   var.value = NULL;
++   dpad_stick_mode = 0;
++
++   if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
++   {
++      if (!strcmp(var.value, "enabled"))
++         dpad_stick_mode = 1;
++      else if (!strcmp(var.value, "both"))
++         dpad_stick_mode = 2;
++   }
++
+    var.key = "parallel-n64-mouse-mode";
+    var.value = NULL;
+ 
+@@ -3638,11 +3676,21 @@ void update_variables(bool startup)
+ 
+    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+    {
+-      if (!strcmp(var.value, "auto")) { }
++      if (!strcmp(var.value, "auto"))
++      {
++         g_count_per_scanline = 0;
++         CountPerScanlineOverride = 0;
++      }
+       else if (!strcmp(var.value, "1500"))
++      {
+          g_count_per_scanline = 1500;
++         CountPerScanlineOverride = 1500;
++      }
+       else if (!strcmp(var.value, "2200"))
++      {
+          g_count_per_scanline = 2200;
++         CountPerScanlineOverride = 2200;
++      }
+    }
+ 
+    var.key = "parallel-n64-alt-map";
+diff --git a/libretro/libretro_core_options.h b/libretro/libretro_core_options.h
+index fe1ec20..4e59e21 100644
+--- a/libretro/libretro_core_options.h
++++ b/libretro/libretro_core_options.h
+@@ -138,9 +138,13 @@ struct retro_core_option_v2_definition option_defs_us[] = {
+ #ifdef HAVE_PARALLEL
+             { "parallel", "ParaLLEl" },
+ #endif
++#ifdef HAVE_THR_AL
+             { "angrylion", "Angrylion" },
++#endif
+ #if defined(HAVE_OPENGL) || defined(HAVE_OPENGLES)
++#ifdef HAVE_GLIDEN64
+             { "gliden64", "GLideN64" },
++#endif
+             { "glide64", "Glide64" },
+             { "gln64", "glN64" },
+             { "rice", "Rice" },
+@@ -149,8 +153,10 @@ struct retro_core_option_v2_definition option_defs_us[] = {
+         },
+ #ifdef HAVE_PARALLEL
+         "parallel"
+-#elif defined(HAVE_OPENGL) || defined(HAVE_OPENGLES)
++#elif defined(HAVE_GLIDEN64)
+         "gliden64"
++#elif defined(HAVE_OPENGL) || defined(HAVE_OPENGLES)
++        "rice"
+ #else
+         "angrylion"
+ #endif
+@@ -282,6 +288,22 @@ struct retro_core_option_v2_definition option_defs_us[] = {
+         },
+         "auto"
+     },
++    {
++        CORE_NAME "-countperop",
++        "Count Per Op (Restart)",
++        NULL,
++        "CPU cycles per instruction (auto = game INI, higher = less CPU load).",
++        NULL,
++        "hacks",
++        {
++            { "auto", "Auto" },
++            { "1", "1" },
++            { "2", "2" },
++            { "3", "3" },
++            { NULL, NULL },
++        },
++        "auto"
++    },
+     {
+         CORE_NAME "-allow-large-roms",
+         "Allow Large ROMs",
+@@ -1664,6 +1686,21 @@ struct retro_core_option_v2_definition option_defs_us[] = {
+         },
+         "100"
+     },
++    {
++        CORE_NAME "-dpad-stick",
++        "D-Pad Controls Analog Stick",
++        NULL,
++        "For devices without an analog stick: while the real stick is neutral, the D-Pad moves the N64 stick. 'Stick Only' avoids double input in games that also read the N64 D-Pad.",
++        NULL,
++        "input",
++        {
++            { "disabled", "Disabled" },
++            { "enabled", "Stick Only" },
++            { "both", "Stick + D-Pad" },
++            { NULL, NULL },
++        },
++        "disabled"
++    },
+     {
+         CORE_NAME "-astick-snap-angle-active",
+         "Snap Controller Angle",
+diff --git a/libretro/shader_bincache_es2.c b/libretro/shader_bincache_es2.c
+new file mode 100644
+index 0000000..05edb35
+--- /dev/null
++++ b/libretro/shader_bincache_es2.c
+@@ -0,0 +1,338 @@
++#include <glsym/glsym.h>
++#include "shader_bincache_es2.h"
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include <encodings/crc32.h>
++#include <file/file_path.h>
++#include <streams/file_stream.h>
++#include <retro_miscellaneous.h>
++
++#include "system_folder.h"
++
++extern const char *retro_get_system_directory(void);
++
++#define ES2_BC_MAGIC         "P64B"
++#define ES2_BC_VERSION       1u
++#define ES2_BC_BUILD_TAG     "2cb577b"
++#define ES2_BC_MAX_FILE      (2u * 1024u * 1024u)
++#define ES2_BC_MAX_KEY       64u
++#define ES2_BC_MAX_FORMATS   16
++
++#ifndef GL_PROGRAM_BINARY_LENGTH_OES
++#define GL_PROGRAM_BINARY_LENGTH_OES 0x8741
++#endif
++#ifndef GL_NUM_PROGRAM_BINARY_FORMATS_OES
++#define GL_NUM_PROGRAM_BINARY_FORMATS_OES 0x87FE
++#endif
++#ifndef GL_PROGRAM_BINARY_FORMATS_OES
++#define GL_PROGRAM_BINARY_FORMATS_OES 0x87FF
++#endif
++
++struct es2_bc_hdr
++{
++   char     magic[4];
++   uint32_t version;
++   uint32_t env_crc;
++};
++
++struct es2_bc_entry
++{
++   uint8_t  key[ES2_BC_MAX_KEY];
++   uint32_t key_len;
++   uint32_t fmt;
++   uint32_t len;
++   uint8_t *data;
++   uint8_t  invalid;
++};
++
++struct es2_bincache
++{
++   char     path[PATH_MAX_LENGTH];
++   uint32_t env_crc;
++   int      num_formats;
++   GLint    formats[ES2_BC_MAX_FORMATS];
++   struct es2_bc_entry *entries;
++   size_t   count;
++   size_t   cap;
++   size_t   bytes_used;
++   int      dirty;
++   int      enabled;
++};
++
++#if defined(HAVE_OPENGLES) && !defined(HAVE_OPENGLES3)
++static bool es2_bc_ext_supported(void)
++{
++   const char *exts = (const char *)glGetString(GL_EXTENSIONS);
++   if (!exts || !strstr(exts, "GL_OES_get_program_binary"))
++      return false;
++   if (!glGetProgramBinaryOES || !glProgramBinaryOES)
++      return false;
++   return true;
++}
++
++static bool es2_bc_format_ok(const es2_bincache_t *c, uint32_t fmt)
++{
++   int i;
++   for (i = 0; i < c->num_formats; i++)
++      if ((uint32_t)c->formats[i] == fmt)
++         return true;
++   return false;
++}
++
++static struct es2_bc_entry *es2_bc_find(es2_bincache_t *c, const void *key, size_t key_len)
++{
++   size_t i;
++   for (i = 0; i < c->count; i++)
++   {
++      if (!c->entries[i].invalid && c->entries[i].key_len == key_len
++            && memcmp(c->entries[i].key, key, key_len) == 0)
++         return &c->entries[i];
++   }
++   return NULL;
++}
++
++static bool es2_bc_push(es2_bincache_t *c, const void *key, size_t key_len, uint32_t fmt, const uint8_t *data, uint32_t len)
++{
++   size_t rec_bytes = 16u + key_len + len;
++   struct es2_bc_entry *e;
++   if (key_len == 0 || key_len > ES2_BC_MAX_KEY || len == 0)
++      return false;
++   if (c->bytes_used + rec_bytes > ES2_BC_MAX_FILE)
++      return false;
++   if (c->count == c->cap)
++   {
++      size_t new_cap = c->cap ? c->cap * 2 : 64;
++      struct es2_bc_entry *n = (struct es2_bc_entry *)realloc(c->entries, new_cap * sizeof(*n));
++      if (!n)
++         return false;
++      c->entries = n;
++      c->cap = new_cap;
++   }
++   e = &c->entries[c->count++];
++   memset(e, 0, sizeof(*e));
++   memcpy(e->key, key, key_len);
++   e->key_len = (uint32_t)key_len;
++   e->fmt = fmt;
++   e->len = len;
++   e->data = (uint8_t *)malloc(len);
++   if (!e->data)
++   {
++      c->count--;
++      return false;
++   }
++   memcpy(e->data, data, len);
++   c->bytes_used += rec_bytes;
++   return true;
++}
++
++es2_bincache_t *es2_bincache_open(const char *tag, uint32_t shader_hdr_crc)
++{
++   es2_bincache_t *c;
++   const char *sys, *ren, *ver;
++   char dir[PATH_MAX_LENGTH], fname[128];
++   RFILE *f;
++   struct es2_bc_hdr hdr;
++   int64_t fsize;
++
++   if (!tag || !es2_bc_ext_supported())
++      return NULL;
++
++   c = (es2_bincache_t *)calloc(1, sizeof(*c));
++   if (!c)
++      return NULL;
++
++   glGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS_OES, &c->num_formats);
++   if (c->num_formats <= 0)
++   {
++      free(c);
++      return NULL;
++   }
++   if (c->num_formats > ES2_BC_MAX_FORMATS)
++      c->num_formats = ES2_BC_MAX_FORMATS;
++   glGetIntegerv(GL_PROGRAM_BINARY_FORMATS_OES, c->formats);
++
++   ren = (const char *)glGetString(GL_RENDERER);
++   ver = (const char *)glGetString(GL_VERSION);
++   c->env_crc = encoding_crc32(0, (const uint8_t *)ES2_BC_BUILD_TAG, strlen(ES2_BC_BUILD_TAG));
++   c->env_crc = encoding_crc32(c->env_crc, (const uint8_t *)(ren ? ren : ""), ren ? strlen(ren) : 0);
++   c->env_crc = encoding_crc32(c->env_crc, (const uint8_t *)(ver ? ver : ""), ver ? strlen(ver) : 0);
++   c->env_crc = encoding_crc32(c->env_crc, (const uint8_t *)&shader_hdr_crc, sizeof(shader_hdr_crc));
++
++   sys = retro_get_system_directory();
++   fill_pathname_join(dir, sys ? sys : "", PARALLEL_N64_SYSTEM_FOLDER, sizeof(dir));
++   fill_pathname_join(dir, dir, "shaders", sizeof(dir));
++   path_mkdir(dir);
++   snprintf(fname, sizeof(fname), "%s_es2.bincache", tag);
++   fill_pathname_join(c->path, dir, fname, sizeof(c->path));
++   c->enabled = 1;
++
++   f = filestream_open(c->path, RETRO_VFS_FILE_ACCESS_READ, RETRO_VFS_FILE_ACCESS_HINT_NONE);
++   if (!f)
++      return c;
++
++   fsize = filestream_get_size(f);
++   if (fsize < (int64_t)sizeof(hdr) || fsize > (int64_t)(ES2_BC_MAX_FILE + sizeof(hdr)))
++   {
++      filestream_close(f);
++      c->dirty = 1;
++      return c;
++   }
++   if (filestream_read(f, &hdr, sizeof(hdr)) != (int64_t)sizeof(hdr)
++         || memcmp(hdr.magic, ES2_BC_MAGIC, 4) != 0
++         || hdr.version != ES2_BC_VERSION
++         || hdr.env_crc != c->env_crc)
++   {
++      filestream_close(f);
++      c->dirty = 1;
++      return c;
++   }
++
++   for (;;)
++   {
++      uint32_t meta[4]; /* key_len, fmt, len, payload_crc */
++      uint8_t key[ES2_BC_MAX_KEY];
++      uint8_t *buf;
++      if (filestream_read(f, meta, sizeof(meta)) != (int64_t)sizeof(meta))
++         break;
++      if (meta[0] == 0 || meta[0] > ES2_BC_MAX_KEY || meta[2] == 0 || meta[2] > ES2_BC_MAX_FILE)
++      {
++         c->dirty = 1;
++         break;
++      }
++      if (filestream_read(f, key, meta[0]) != (int64_t)meta[0])
++      {
++         c->dirty = 1;
++         break;
++      }
++      buf = (uint8_t *)malloc(meta[2]);
++      if (!buf)
++         break;
++      if (filestream_read(f, buf, meta[2]) != (int64_t)meta[2])
++      {
++         free(buf);
++         c->dirty = 1;
++         break;
++      }
++      if (encoding_crc32(0, buf, meta[2]) != meta[3] || !es2_bc_format_ok(c, meta[1]))
++      {
++         free(buf);
++         c->dirty = 1;
++         continue;
++      }
++      if (!es2_bc_find(c, key, meta[0]))
++         es2_bc_push(c, key, meta[0], meta[1], buf, meta[2]);
++      free(buf);
++   }
++   filestream_close(f);
++   return c;
++}
++
++bool es2_bincache_load(es2_bincache_t *c, const void *key, size_t key_len, GLuint program)
++{
++   struct es2_bc_entry *e;
++   GLint linked = GL_FALSE;
++   if (!c || !c->enabled || !program)
++      return false;
++   e = es2_bc_find(c, key, key_len);
++   if (!e || !es2_bc_format_ok(c, e->fmt))
++      return false;
++   while (glGetError() != GL_NO_ERROR) {}
++   glProgramBinaryOES(program, (GLenum)e->fmt, e->data, (GLsizei)e->len);
++   if (glGetError() != GL_NO_ERROR)
++   {
++      e->invalid = 1;
++      c->dirty = 1;
++      return false;
++   }
++   glGetProgramiv(program, GL_LINK_STATUS, &linked);
++   if (!linked)
++   {
++      e->invalid = 1;
++      c->dirty = 1;
++      return false;
++   }
++   glsm_uniforms_forget(program);
++   return true;
++}
++
++void es2_bincache_store(es2_bincache_t *c, const void *key, size_t key_len, GLuint program)
++{
++   GLint len = 0, out_len = 0;
++   GLenum fmt = 0;
++   uint8_t *buf;
++   if (!c || !c->enabled || !program || key_len == 0 || key_len > ES2_BC_MAX_KEY)
++      return;
++   if (es2_bc_find(c, key, key_len))
++      return;
++   glGetProgramiv(program, GL_PROGRAM_BINARY_LENGTH_OES, &len);
++   if (len <= 0 || (uint32_t)len > ES2_BC_MAX_FILE - c->bytes_used)
++      return;
++   buf = (uint8_t *)malloc((size_t)len);
++   if (!buf)
++      return;
++   while (glGetError() != GL_NO_ERROR) {}
++   glGetProgramBinaryOES(program, len, &out_len, &fmt, buf);
++   if (glGetError() == GL_NO_ERROR && out_len > 0 && out_len <= len && es2_bc_format_ok(c, (uint32_t)fmt))
++   {
++      if (es2_bc_push(c, key, key_len, (uint32_t)fmt, buf, (uint32_t)out_len))
++         c->dirty = 1;
++   }
++   free(buf);
++}
++
++void es2_bincache_close(es2_bincache_t *c)
++{
++   size_t i;
++   if (!c)
++      return;
++   if (c->dirty && c->path[0])
++   {
++      char tmp[PATH_MAX_LENGTH];
++      RFILE *f;
++      snprintf(tmp, sizeof(tmp), "%s.tmp", c->path);
++      f = filestream_open(tmp, RETRO_VFS_FILE_ACCESS_WRITE, RETRO_VFS_FILE_ACCESS_HINT_NONE);
++      if (f)
++      {
++         struct es2_bc_hdr hdr;
++         bool ok = true;
++         memcpy(hdr.magic, ES2_BC_MAGIC, 4);
++         hdr.version = ES2_BC_VERSION;
++         hdr.env_crc = c->env_crc;
++         ok = filestream_write(f, &hdr, sizeof(hdr)) == (int64_t)sizeof(hdr);
++         for (i = 0; ok && i < c->count; i++)
++         {
++            uint32_t meta[4];
++            if (c->entries[i].invalid)
++               continue;
++            meta[0] = c->entries[i].key_len;
++            meta[1] = c->entries[i].fmt;
++            meta[2] = c->entries[i].len;
++            meta[3] = encoding_crc32(0, c->entries[i].data, c->entries[i].len);
++            ok = filestream_write(f, meta, sizeof(meta)) == (int64_t)sizeof(meta)
++               && filestream_write(f, c->entries[i].key, c->entries[i].key_len) == (int64_t)c->entries[i].key_len
++               && filestream_write(f, c->entries[i].data, c->entries[i].len) == (int64_t)c->entries[i].len;
++         }
++         ok = (filestream_close(f) == 0) && ok;
++         if (ok)
++         {
++            remove(c->path);
++            rename(tmp, c->path);
++         }
++         else
++            remove(tmp);
++      }
++   }
++   for (i = 0; i < c->count; i++)
++      free(c->entries[i].data);
++   free(c->entries);
++   free(c);
++}
++#else
++es2_bincache_t *es2_bincache_open(const char *tag, uint32_t shader_hdr_crc) { (void)tag; (void)shader_hdr_crc; return NULL; }
++bool es2_bincache_load(es2_bincache_t *c, const void *key, size_t key_len, GLuint program) { (void)c; (void)key; (void)key_len; (void)program; return false; }
++void es2_bincache_store(es2_bincache_t *c, const void *key, size_t key_len, GLuint program) { (void)c; (void)key; (void)key_len; (void)program; }
++void es2_bincache_close(es2_bincache_t *c) { (void)c; }
++#endif
+diff --git a/libretro/shader_bincache_es2.h b/libretro/shader_bincache_es2.h
+new file mode 100644
+index 0000000..9765830
+--- /dev/null
++++ b/libretro/shader_bincache_es2.h
+@@ -0,0 +1,24 @@
++#ifndef SHADER_BINCACHE_ES2_H
++#define SHADER_BINCACHE_ES2_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <glsm/glsm.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef struct es2_bincache es2_bincache_t;
++
++es2_bincache_t *es2_bincache_open(const char *tag, uint32_t shader_hdr_crc);
++bool es2_bincache_load(es2_bincache_t *c, const void *key, size_t key_len, GLuint program);
++void es2_bincache_store(es2_bincache_t *c, const void *key, size_t key_len, GLuint program);
++void es2_bincache_close(es2_bincache_t *c);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/mupen64plus-core/src/main/mupen64plus.ini.h b/mupen64plus-core/src/main/mupen64plus.ini.h
+index 4d05aa3..dc2ee9e 100644
+--- a/mupen64plus-core/src/main/mupen64plus.ini.h
++++ b/mupen64plus-core/src/main/mupen64plus.ini.h
+@@ -9584,6 +9584,7 @@ char inifile[] =
+ "Players=4\n"
+ "Rumble=Yes\n"
+ "Transferpak=Yes\n"
++"CountPerOp=3\n"
+ "\n"
+ "[7FB25633FDB226F35A222B4EA17BD2DC]\n"
+ "GoodName=Mario Tennis (U) [f1] (Save)\n"
+@@ -16757,6 +16758,7 @@ char inifile[] =
+ "SaveType=None\n"
+ "Mempak=Yes\n"
+ "Rumble=Yes\n"
++"CountPerOp=3\n"
+ "\n"
+ "[637B9A40BED777FC96EB1BD07EA74783]\n"
+ "GoodName=Vigilante 8 (E) [h1C]\n"
+@@ -16770,6 +16772,7 @@ char inifile[] =
+ "SaveType=None\n"
+ "Mempak=Yes\n"
+ "Rumble=Yes\n"
++"CountPerOp=3\n"
+ "\n"
+ "[B69B84083D1B4EC99A465B3067F74417]\n"
+ "GoodName=Vigilante 8 (F) [b1]\n"
+@@ -16783,6 +16786,7 @@ char inifile[] =
+ "SaveType=None\n"
+ "Mempak=Yes\n"
+ "Rumble=Yes\n"
++"CountPerOp=3\n"
+ "\n"
+ "[D616ADF6441ACBBD0E6BEF023A8F6031]\n"
+ "GoodName=Vigilante 8 (U) [!]\n"
+@@ -16791,6 +16795,7 @@ char inifile[] =
+ "SaveType=None\n"
+ "Mempak=Yes\n"
+ "Rumble=Yes\n"
++"CountPerOp=3\n"
+ "\n"
+ "[9F42209E413A1A92C788BF7BC26BFB7B]\n"
+ "GoodName=Vigilante 8 (U) [b1]\n"
+diff --git a/mupen64plus-core/src/plugin/emulate_game_controller_via_libretro.c b/mupen64plus-core/src/plugin/emulate_game_controller_via_libretro.c
+index 8c5a3d4..f90fd34 100644
+--- a/mupen64plus-core/src/plugin/emulate_game_controller_via_libretro.c
++++ b/mupen64plus-core/src/plugin/emulate_game_controller_via_libretro.c
+@@ -41,6 +41,7 @@ extern int pad_pak_types[4];
+ extern int pad_present[4];
+ extern int astick_deadzone;
+ extern int astick_sensitivity;
++extern int dpad_stick_mode;
+ extern int astick_snap_active;
+ extern int astick_snap_max_angle;
+ extern int astick_snap_min_displacement_percent;
+@@ -683,10 +684,42 @@ static void inputGetKeys_reuse(int16_t analogX, int16_t analogY, int Control, BU
+          apply_mouse_button(Keys, mouse_wheel_down_btn);
+    }
+ 
+-   Keys->R_DPAD = PAD_HELD(RETRO_DEVICE_ID_JOYPAD_RIGHT);
+-   Keys->L_DPAD = PAD_HELD(RETRO_DEVICE_ID_JOYPAD_LEFT);
+-   Keys->D_DPAD = PAD_HELD(RETRO_DEVICE_ID_JOYPAD_DOWN);
+-   Keys->U_DPAD = PAD_HELD(RETRO_DEVICE_ID_JOYPAD_UP);
++   {
++      int dpad_r = PAD_HELD(RETRO_DEVICE_ID_JOYPAD_RIGHT);
++      int dpad_l = PAD_HELD(RETRO_DEVICE_ID_JOYPAD_LEFT);
++      int dpad_d = PAD_HELD(RETRO_DEVICE_ID_JOYPAD_DOWN);
++      int dpad_u = PAD_HELD(RETRO_DEVICE_ID_JOYPAD_UP);
++
++      if (dpad_stick_mode != 0 && Keys->X_AXIS == 0 && Keys->Y_AXIS == 0)
++      {
++         int dx = (dpad_r ? 1 : 0) - (dpad_l ? 1 : 0);
++         int dy = (dpad_u ? 1 : 0) - (dpad_d ? 1 : 0);
++         if (dx != 0 || dy != 0)
++         {
++            int32_t mag = (80 * astick_sensitivity + 50) / 100;
++            if (mag > 80) mag = 80;
++            if (dx != 0 && dy != 0)
++               mag = (int32_t)(((int64_t)mag * ANALOG_INV_SQRT2_16_16 + 32768) >> 16);
++            Keys->X_AXIS = dx * mag;
++            Keys->Y_AXIS = dy * mag;
++         }
++      }
++
++      if (dpad_stick_mode == 1)
++      {
++         Keys->R_DPAD = 0;
++         Keys->L_DPAD = 0;
++         Keys->D_DPAD = 0;
++         Keys->U_DPAD = 0;
++      }
++      else
++      {
++         Keys->R_DPAD = dpad_r;
++         Keys->L_DPAD = dpad_l;
++         Keys->D_DPAD = dpad_d;
++         Keys->U_DPAD = dpad_u;
++      }
++   }
+ 
+    /* Some Aleck64 games (Eleven Beat) probe the pad's d-pad to detect the
+     * cabinet joystick type and error out unless all four bits read held,
+diff --git a/mupen64plus-video-glide64/src/Glitch64/glitch64_combiner.c b/mupen64plus-video-glide64/src/Glitch64/glitch64_combiner.c
+index 5935726..507db16 100644
+--- a/mupen64plus-video-glide64/src/Glitch64/glitch64_combiner.c
++++ b/mupen64plus-video-glide64/src/Glitch64/glitch64_combiner.c
+@@ -20,6 +20,8 @@
+ 
+ #include <stdint.h>
+ #include "../../../libretro/system_folder.h"
++#include "../../../libretro/shader_bincache_es2.h"
++static es2_bincache_t *glide64_bincache = NULL;
+ #ifdef _WIN32
+ #include <windows.h>
+ #else // _WIN32
+@@ -574,13 +576,33 @@ static int complete_shader_program(shader_program_key *shader)
+    return 1;
+ }
+ 
++static void combiner_cache_key(const shader_program_key *shader, int32_t *fields);
+ static void finish_shader_program_setup(shader_program_key *shader)
+ {
++   int32_t bc_key[6];
++   combiner_cache_key(shader, bc_key);
++   if (glide64_bincache)
++   {
++      GLuint cached_prog = glCreateProgram();
++      if (es2_bincache_load(glide64_bincache, bc_key, sizeof(bc_key), cached_prog))
++      {
++         shader->program_object = cached_prog;
++         shader->pending = 0;
++         glUseProgram(shader->program_object);
++         shader_find_uniforms(shader);
++         append_shader_program(shader);
++         current_shader = &shader_programs[shader->index];
++         return;
++      }
++      glDeleteProgram(cached_prog);
++   }
+    start_shader_program(shader);
+    /* one that did not link is drawn by the shared program, where there is
+     * one, as one still compiling is */
+    if (!complete_shader_program(shader) && uber_program.program_object)
+       shader->pending = 2;
++   else if (glide64_bincache)
++      es2_bincache_store(glide64_bincache, bc_key, sizeof(bc_key), shader->program_object);
+    append_shader_program(shader);
+    /* the program bound now: the uniforms set until the next switch go to
+     * it (they went to the program before, and GL refused them) */
+@@ -1020,6 +1042,8 @@ void init_combiner(void)
+    need_to_compile = 1;
+    dither_enabled = 0;
+ 
++   if (!glide64_bincache)
++      glide64_bincache = es2_bincache_open("glide64", combiner_cache_version());
+    combiner_cache_load();
+ }
+ 
+@@ -1197,6 +1221,8 @@ void compile_shader(void)
+ void free_combiners(void)
+ {
+    combiner_cache_save();
++   es2_bincache_close(glide64_bincache);
++   glide64_bincache = NULL;
+ 
+    if (shader_programs)
+    {
+diff --git a/mupen64plus-video-rice/src/GraphicsContext.c b/mupen64plus-video-rice/src/GraphicsContext.c
+index 79c0db7..4fba200 100644
+--- a/mupen64plus-video-rice/src/GraphicsContext.c
++++ b/mupen64plus-video-rice/src/GraphicsContext.c
+@@ -27,6 +27,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+ #include "Debugger.h"
+ #include "FrameBuffer.h"
+ #include "GraphicsContext.h"
++#include "RiceGLState.h"
+ #include "RiceVk.h"
+ #include "Video.h"
+ #include "../../libretro/libretro_private.h"
+@@ -93,6 +94,7 @@ void RiceGC_Initialize(void)
+     if (RICE_ON_VK)
+         rice_vk_open();
+     gc_init_state();
++    RiceGL_ResetFrameBounds();
+ 
+     /* two cleared, handed-off frames, so neither buffer starts with garbage */
+     RiceGC_Clear(CLEAR_COLOR_AND_DEPTH_BUFFER, 0xFF000000, 1.0f);
+@@ -136,9 +138,13 @@ void RiceGC_UpdateFrame(void)
+     if (renderCallback)
+         (*renderCallback)(status.bScreenIsDrawn);
+ 
++    /* clear narrow untouched overscan strips (e.g. GoldenEye left edge) */
++    RiceGL_ClearUntouchedMargins();
++
+     /* on Vulkan the frame to the window, where it is presented from */
+     rice_vk_swap();
+     retro_return(true);
++    RiceGL_ResetFrameBounds();
+ 
+     RGL_DepthMask(GL_TRUE);
+     RGL_ClearDepth(1.0f);
+diff --git a/mupen64plus-video-rice/src/RiceCombiner.c b/mupen64plus-video-rice/src/RiceCombiner.c
+index e1659d6..9805315 100644
+--- a/mupen64plus-video-rice/src/RiceCombiner.c
++++ b/mupen64plus-video-rice/src/RiceCombiner.c
+@@ -31,6 +31,9 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+ #include "RiceCombinerText.h"
+ #include "RiceGLTex.h"
+ #include "RiceVk.h"
++#include "../../../libretro/shader_bincache_es2.h"
++#include <encodings/crc32.h>
++static es2_bincache_t *rice_bincache = NULL;
+ #include "RSP_Parser.h"
+ #include "Video.h"
+ 
+@@ -67,7 +70,7 @@ static void create_shared(GLuint vs);
+ 
+ #define ALPHA_TEST "    if(gl_FragColor.a < AlphaRef) discard;                        \n"
+ 
+-static GLuint vertexProgram = 9999;
++static GLuint vertexProgram = 0;
+ static const char *vertexShader =
+ "#version " GLSL_VERSION "\n"
+ #if !defined(HAVE_OPENGLES)
+@@ -218,6 +221,8 @@ void RiceCombiner_Create(void)
+     glDeleteShader(fs);
+     create_shared(vs);
+     glDeleteShader(vs);
++    if (!rice_bincache)
++        rice_bincache = es2_bincache_open("rice", encoding_crc32(0, (const uint8_t *)vertexShader, strlen(vertexShader)));
+ }
+ 
+ void RiceCombiner_Destroy(void)
+@@ -227,6 +232,8 @@ void RiceCombiner_Destroy(void)
+ 
+     combiner_journal_close(c->journal);
+     c->journal = NULL;
++    es2_bincache_close(rice_bincache);
++    rice_bincache = NULL;
+ 
+     for (i = 0; i < c->numPrograms; i++)
+     {
+@@ -234,6 +241,7 @@ void RiceCombiner_Destroy(void)
+         {
+             if (c->programs[i].pending == 1)
+                 glDeleteShader(c->programs[i].fragmentShaderID);
++            glsm_uniforms_forget(c->programs[i].programID);
+             glDeleteProgram(c->programs[i].programID);
+         }
+         c->programs[i].programID = 0;
+@@ -243,9 +251,9 @@ void RiceCombiner_Destroy(void)
+         glDeleteProgram(shared.programID);
+     shared.programID = 0;
+     /* made again with the next programs: this one goes with them */
+-    if (!RICE_ON_VK && vertexProgram != 9999)
++    if (!RICE_ON_VK && vertexProgram != 0)
+         glDeleteShader(vertexProgram);
+-    vertexProgram = 9999;
++    vertexProgram = 0;
+     free(c->programs);
+     c->programs = NULL;
+ 
+@@ -473,6 +481,7 @@ static int take_slot(void)
+     {
+         if (c->programs[i].pending == 1)
+             glDeleteShader(c->programs[i].fragmentShaderID);
++        glsm_uniforms_forget(c->programs[i].programID);
+         glDeleteProgram(c->programs[i].programID);
+     }
+     return i;
+@@ -527,56 +536,81 @@ static int build_program(int draw)
+         res.pending = 1;
+     }
+ 
+-    if (vertexProgram == 9999)
+     {
+-        vertexProgram = res.vertexShaderID = glCreateShader(GL_VERTEX_SHADER);
+-        glShaderSource(res.vertexShaderID, 1, &vertexShader, NULL);
+-        glCompileShader(res.vertexShaderID);
+-    }
+-    else
+-        res.vertexShaderID = vertexProgram;
++        uint32_t bc_key[3];
++        bc_key[0] = res.dwMux0;
++        bc_key[1] = res.dwMux1;
++        bc_key[2] = (res.alphaTest ? 1u : 0u) | (res.fogIsUsed ? 2u : 0u);
++        if (!res.pending && rice_bincache)
++        {
++            GLuint cached_prog = glCreateProgram();
++            if (es2_bincache_load(rice_bincache, bc_key, sizeof(bc_key), cached_prog))
++            {
++                res.programID = cached_prog;
++                res.pending = 0;
++                res.fragmentShaderID = 0;
++                locate_uniforms(&res);
++                slot = take_slot();
++                c->programs[slot] = res;
++                c->lastIndex = slot;
++                return slot;
++            }
++            glDeleteProgram(cached_prog);
++        }
+ 
+-    RiceCombiner_ProgramText(&c->mux, oglNewFP, NULL, NULL);
++        if (vertexProgram == 0)
++        {
++            vertexProgram = res.vertexShaderID = glCreateShader(GL_VERTEX_SHADER);
++            glShaderSource(res.vertexShaderID, 1, &vertexShader, NULL);
++            glCompileShader(res.vertexShaderID);
++        }
++        else
++            res.vertexShaderID = vertexProgram;
+ 
+-    res.fragmentShaderID = glCreateShader(GL_FRAGMENT_SHADER);
++        RiceCombiner_ProgramText(&c->mux, oglNewFP, NULL, NULL);
+ 
+-    strcpy(tmpShader, "#version " GLSL_VERSION "\n");
+-    if (c->alphaTest)
+-        strcat(tmpShader, "#define ALPHA_TEST\n");
+-    if (c->fog)
+-        strcat(tmpShader, "#define FOG\n");
++        res.fragmentShaderID = glCreateShader(GL_FRAGMENT_SHADER);
+ 
+-    strcat(tmpShader, oglNewFP);
++        strcpy(tmpShader, "#version " GLSL_VERSION "\n");
++        if (c->alphaTest)
++            strcat(tmpShader, "#define ALPHA_TEST\n");
++        if (c->fog)
++            strcat(tmpShader, "#define FOG\n");
+ 
+-    glShaderSource(res.fragmentShaderID, 1, &shaderSource, NULL);
+-    glCompileShader(res.fragmentShaderID);
++        strcat(tmpShader, oglNewFP);
+ 
+-    if (!res.pending)
+-        glGetShaderiv(res.fragmentShaderID, GL_COMPILE_STATUS, &success);
+-    if (!res.pending && !success)
+-    {
+-        printf("Error compiling shader!\n %s", oglNewFP);
+-        print_log(res.fragmentShaderID, false);
+-    }
++        glShaderSource(res.fragmentShaderID, 1, &shaderSource, NULL);
++        glCompileShader(res.fragmentShaderID);
+ 
+-    res.programID = glCreateProgram();
+-    glAttachShader(res.programID, res.vertexShaderID);
+-    glAttachShader(res.programID, res.fragmentShaderID);
++        if (!res.pending)
++            glGetShaderiv(res.fragmentShaderID, GL_COMPILE_STATUS, &success);
++        if (!res.pending && !success)
++        {
++            printf("Error compiling shader!\n %s", oglNewFP);
++            print_log(res.fragmentShaderID, false);
++        }
+ 
+-    bind_attributes(res.programID);
++        res.programID = glCreateProgram();
++        glAttachShader(res.programID, res.vertexShaderID);
++        glAttachShader(res.programID, res.fragmentShaderID);
+ 
+-    glLinkProgram(res.programID);
++        bind_attributes(res.programID);
+ 
+-    /* asked nothing: it links behind, own_ready() asking when it is done */
+-    if (!res.pending)
+-    {
+-        glGetProgramiv(res.programID, GL_LINK_STATUS, &success);
+-        if (!success)
++        glLinkProgram(res.programID);
++
++        /* asked nothing: it links behind, own_ready() asking when it is done */
++        if (!res.pending)
+         {
+-            printf("Error linking program!\n");
+-            print_log(res.fragmentShaderID, false);
++            glGetProgramiv(res.programID, GL_LINK_STATUS, &success);
++            if (!success)
++            {
++                printf("Error linking program!\n");
++                print_log(res.fragmentShaderID, false);
++            }
++            else if (rice_bincache)
++                es2_bincache_store(rice_bincache, bc_key, sizeof(bc_key), res.programID);
++            locate_uniforms(&res);
+         }
+-        locate_uniforms(&res);
+     }
+ 
+     slot = take_slot();
+diff --git a/mupen64plus-video-rice/src/RiceGLDraw.c b/mupen64plus-video-rice/src/RiceGLDraw.c
+index 3b1dd8e..c4c7567 100644
+--- a/mupen64plus-video-rice/src/RiceGLDraw.c
++++ b/mupen64plus-video-rice/src/RiceGLDraw.c
+@@ -24,6 +24,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+ #include "Config.h"
+ #include "RenderBase.h"
+ #include "RiceGLDraw.h"
++#include "RiceGLState.h"
+ #include "RiceVk.h"
+ #include "RSP_Parser.h"
+ #include "Video.h"
+@@ -62,10 +63,90 @@ void RiceGL_ViewportN64(void)
+           windowSetting.vpWidthW, windowSetting.vpHeightW);
+ }
+ 
++static void rice_track_texrect_quad(const TLITVERTEX *v)
++{
++    float min_x, min_y, max_x, max_y;
++    int i;
++
++    if (status.bHandleN64RenderTexture)
++        return;
++
++    min_x = max_x = v[0].x;
++    min_y = max_y = v[0].y;
++    for (i = 1; i < 4; i++)
++    {
++        if (v[i].x < min_x) min_x = v[i].x;
++        if (v[i].x > max_x) max_x = v[i].x;
++        if (v[i].y < min_y) min_y = v[i].y;
++        if (v[i].y > max_y) max_y = v[i].y;
++    }
++    RiceGL_TrackFrameBounds((int)min_x, (int)min_y, (int)(max_x + 0.999f), (int)(max_y + 0.999f));
++}
++
++static void rice_track_tris_bounds(void)
++{
++    int vp_x0, vp_y0, vp_x1, vp_y1;
++    uint32_t i;
++    bool has_vtx = false;
++    float min_x = 0.0f, min_y = 0.0f, max_x = 0.0f, max_y = 0.0f;
++
++    if (status.bHandleN64RenderTexture || gRSP.numVertices == 0)
++        return;
++
++    vp_x0 = windowSetting.vpLeftW;
++    vp_y0 = windowSetting.vpTopW;
++    vp_x1 = windowSetting.vpLeftW + windowSetting.vpWidthW;
++    vp_y1 = windowSetting.vpTopW  + windowSetting.vpHeightW;
++
++    for (i = 0; i < gRSP.numVertices; i++)
++    {
++        uint32_t idx = g_vtxIndex[i];
++        float w = g_vtxProjected5[idx][3];
++        float sx, sy;
++
++        if (w <= 0.0f)
++        {
++            RiceGL_TrackFrameBounds(vp_x0, vp_y0, vp_x1, vp_y1);
++            return;
++        }
++        sx = (g_vtxProjected5[idx][0] / w) * gRSP.vtxXMul + gRSP.vtxXAdd;
++        sy = (g_vtxProjected5[idx][1] / w) * gRSP.vtxYMul + gRSP.vtxYAdd;
++        if (!has_vtx)
++        {
++            min_x = max_x = sx;
++            min_y = max_y = sy;
++            has_vtx = true;
++        }
++        else
++        {
++            if (sx < min_x) min_x = sx;
++            if (sx > max_x) max_x = sx;
++            if (sy < min_y) min_y = sy;
++            if (sy > max_y) max_y = sy;
++        }
++    }
++
++    if (has_vtx)
++    {
++        int ix0 = (int)min_x;
++        int iy0 = (int)min_y;
++        int ix1 = (int)(max_x + 0.999f);
++        int iy1 = (int)(max_y + 0.999f);
++
++        if (ix0 < vp_x0) ix0 = vp_x0;
++        if (iy0 < vp_y0) iy0 = vp_y0;
++        if (ix1 > vp_x1) ix1 = vp_x1;
++        if (iy1 > vp_y1) iy1 = vp_y1;
++
++        RiceGL_TrackFrameBounds(ix0, iy0, ix1, iy1);
++    }
++}
++
+ void RiceGL_DrawTris(void)
+ {
+     RICE_VK(rice_vk_draw_tris());
+     RiceGL_ViewportN64();
++    rice_track_tris_bounds();
+ 
+     /* Enable and point the vertex attribute arrays for the geometry draw.
+      * They are otherwise only set up on a shader-combiner change, but the
+@@ -101,6 +182,7 @@ void RiceGL_DrawTexRect(void)
+ 
+     RICE_VK(rice_vk_draw_tex_rect());
+     RiceGL_ViewportDisplay();
++    rice_track_texrect_quad(v);
+ 
+     cullface = glIsEnabled(GL_CULL_FACE);
+     glDisable(GL_CULL_FACE);
+@@ -151,6 +233,14 @@ void RiceGL_DrawFillRect(float x0, float y0, float x1, float y1, uint32_t color,
+ 
+     RICE_VK(rice_vk_draw_fill_rect(x0, y0, x1, y1, color, depth));
+     RiceGL_ViewportDisplay();
++    if ((color >> 24) == 0xFF)
++    {
++        float fx0 = (x0 < x1) ? x0 : x1;
++        float fx1 = (x0 < x1) ? x1 : x0;
++        float fy0 = (y0 < y1) ? y0 : y1;
++        float fy1 = (y0 < y1) ? y1 : y0;
++        RiceGL_TrackFrameBounds((int)fx0, (int)fy0, (int)(fx1 + 0.999f), (int)(fy1 + 0.999f));
++    }
+ 
+     cullface = glIsEnabled(GL_CULL_FACE);
+     glDisable(GL_CULL_FACE);
+@@ -196,6 +286,7 @@ void RiceGL_DrawSimple2DTexture(void)
+     GLfloat colour[24], tex[12], tex2[12], vertices[24];
+ 
+     RICE_VK(rice_vk_draw_simple_2d_texture());
++    rice_track_texrect_quad(v);
+     cullface = glIsEnabled(GL_CULL_FACE);
+     glDisable(GL_CULL_FACE);
+ 
+@@ -249,6 +340,7 @@ void RiceGL_DrawSpriteR(const float color[4])
+ 
+     RICE_VK(rice_vk_draw_sprite_r(color));
+     RiceGL_ViewportDisplay();
++    rice_track_texrect_quad(v);
+ 
+     cullface = glIsEnabled(GL_CULL_FACE);
+     glDisable(GL_CULL_FACE);
+diff --git a/mupen64plus-video-rice/src/RiceGLState.c b/mupen64plus-video-rice/src/RiceGLState.c
+index 573c55f..58cae7b 100644
+--- a/mupen64plus-video-rice/src/RiceGLState.c
++++ b/mupen64plus-video-rice/src/RiceGLState.c
+@@ -259,3 +259,142 @@ void RiceGL_SetFogColor(uint32_t r, uint32_t g, uint32_t b, uint32_t a)
+     gRDP.fvFogColor[2] = b/255.0f;
+     gRDP.fvFogColor[3] = a/255.0f;
+ }
++
++static int  rice_fb_min_x    = 0;
++static int  rice_fb_min_y    = 0;
++static int  rice_fb_max_x    = 0;
++static int  rice_fb_max_y    = 0;
++static bool rice_fb_has_draw = false;
++
++void RiceGL_ResetFrameBounds(void)
++{
++    rice_fb_min_x    = 0;
++    rice_fb_min_y    = 0;
++    rice_fb_max_x    = 0;
++    rice_fb_max_y    = 0;
++    rice_fb_has_draw = false;
++}
++
++void RiceGL_TrackFrameBounds(int x0, int y0, int x1, int y1)
++{
++    int tmp;
++    int sc_x0, sc_y0, sc_x1, sc_y1;
++    int disp_w, disp_h;
++
++    if (status.bHandleN64RenderTexture)
++        return;
++
++    if (x0 > x1) { tmp = x0; x0 = x1; x1 = tmp; }
++    if (y0 > y1) { tmp = y0; y0 = y1; y1 = tmp; }
++
++    disp_w = (int)windowSetting.uDisplayWidth;
++    disp_h = (int)windowSetting.uDisplayHeight;
++
++    sc_x0 = (int)(gRDP.scissor.left   * windowSetting.fMultX);
++    sc_y0 = (int)(gRDP.scissor.top    * windowSetting.fMultY);
++    sc_x1 = (int)(gRDP.scissor.right  * windowSetting.fMultX);
++    sc_y1 = (int)(gRDP.scissor.bottom * windowSetting.fMultY);
++
++    if (x0 < sc_x0) x0 = sc_x0;
++    if (y0 < sc_y0) y0 = sc_y0;
++    if (x1 > sc_x1) x1 = sc_x1;
++    if (y1 > sc_y1) y1 = sc_y1;
++
++    if (x0 < 0)      x0 = 0;
++    if (y0 < 0)      y0 = 0;
++    if (x1 > disp_w) x1 = disp_w;
++    if (y1 > disp_h) y1 = disp_h;
++
++    if (x1 <= x0 || y1 <= y0)
++        return;
++
++    if (!rice_fb_has_draw)
++    {
++        rice_fb_min_x    = x0;
++        rice_fb_min_y    = y0;
++        rice_fb_max_x    = x1;
++        rice_fb_max_y    = y1;
++        rice_fb_has_draw = true;
++    }
++    else
++    {
++        if (x0 < rice_fb_min_x) rice_fb_min_x = x0;
++        if (y0 < rice_fb_min_y) rice_fb_min_y = y0;
++        if (x1 > rice_fb_max_x) rice_fb_max_x = x1;
++        if (y1 > rice_fb_max_y) rice_fb_max_y = y1;
++    }
++}
++
++void RiceGL_ClearUntouchedMargins(void)
++{
++    int disp_w, disp_h, max_mx, max_my;
++    bool clr_left, clr_right, clr_top, clr_bottom;
++    GLboolean was_scissor;
++    CurScissorType prev_scissor;
++
++    if (!status.bScreenIsDrawn || status.bHandleN64RenderTexture || !rice_fb_has_draw)
++        return;
++
++    disp_w = (int)windowSetting.uDisplayWidth;
++    disp_h = (int)windowSetting.uDisplayHeight;
++    if (disp_w <= 0 || disp_h <= 0)
++        return;
++
++    max_mx = disp_w / 25;
++    max_my = disp_h / 25;
++
++    clr_left   = (rice_fb_min_x > 0 && rice_fb_min_x <= max_mx);
++    clr_right  = (rice_fb_max_x < disp_w && (disp_w - rice_fb_max_x) <= max_mx);
++    clr_top    = (rice_fb_min_y > 0 && rice_fb_min_y <= max_my);
++    clr_bottom = (rice_fb_max_y < disp_h && (disp_h - rice_fb_max_y) <= max_my);
++
++    if (!clr_left && !clr_right && !clr_top && !clr_bottom)
++        return;
++
++    was_scissor  = RGL_IsEnabled(SCISSOR_TEST);
++    prev_scissor = status.curScissor;
++
++    RGL_Enable(SCISSOR_TEST);
++    RGL_ClearColor(0.0f, 0.0f, 0.0f, 1.0f);
++
++    if (clr_left)
++    {
++        RGL_Scissor(0, 0, rice_fb_min_x, disp_h);
++        RGL_Clear(GL_COLOR_BUFFER_BIT);
++    }
++    if (clr_right)
++    {
++        RGL_Scissor(rice_fb_max_x, 0, disp_w - rice_fb_max_x, disp_h);
++        RGL_Clear(GL_COLOR_BUFFER_BIT);
++    }
++    if (clr_top)
++    {
++        RGL_Scissor(0, disp_h - rice_fb_min_y, disp_w, rice_fb_min_y);
++        RGL_Clear(GL_COLOR_BUFFER_BIT);
++    }
++    if (clr_bottom)
++    {
++        RGL_Scissor(0, 0, disp_w, disp_h - rice_fb_max_y);
++        RGL_Clear(GL_COLOR_BUFFER_BIT);
++    }
++
++    RGL_ClearColor(0.0f, 0.0f, 0.0f, 1.0f);
++
++    if (!was_scissor)
++    {
++        RGL_Disable(SCISSOR_TEST);
++        status.curScissor = UNKNOWN_SCISSOR;
++    }
++    else if (prev_scissor == RDP_SCISSOR)
++    {
++        RiceGL_ApplyRDPScissor(true);
++    }
++    else if (prev_scissor == RSP_SCISSOR)
++    {
++        RiceGL_ApplyScissorWithClipRatio(true);
++    }
++    else
++    {
++        status.curScissor = UNKNOWN_SCISSOR;
++    }
++}
+diff --git a/mupen64plus-video-rice/src/RiceGLState.h b/mupen64plus-video-rice/src/RiceGLState.h
+index 3dbef36..c4dc51e 100644
+--- a/mupen64plus-video-rice/src/RiceGLState.h
++++ b/mupen64plus-video-rice/src/RiceGLState.h
+@@ -59,6 +59,11 @@ void RiceGL_UpdateScissorWithClipRatio(void);
+ /* gRDP's fog colour, packed and as floats */
+ void RiceGL_SetFogColor(uint32_t r, uint32_t g, uint32_t b, uint32_t a);
+ 
++/* per-frame drawn bounds tracking and narrow untouched overscan margin clear */
++void RiceGL_ResetFrameBounds(void);
++void RiceGL_TrackFrameBounds(int x0, int y0, int x1, int y1);
++void RiceGL_ClearUntouchedMargins(void);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/mupen64plus-video-rice/src/Video.c b/mupen64plus-video-rice/src/Video.c
+index aabc99c..c555e68 100644
+--- a/mupen64plus-video-rice/src/Video.c
++++ b/mupen64plus-video-rice/src/Video.c
+@@ -395,6 +395,19 @@ void riceViWidthChanged(void)
+     RiceGL_UpdateClipRectangle();
+ }
+ 
++void riceResizeDisplay(unsigned width, unsigned height)
++{
++    if (!width || !height)
++        return;
++    windowSetting.uDisplayWidth  = (unsigned short)width;
++    windowSetting.uDisplayHeight = (unsigned short)height;
++    if (video_started)
++    {
++        SetVIScales();
++        RiceGL_UpdateClipRectangle();
++    }
++}
++
+ int riceInitiateGFX(GFX_INFO Gfx_Info)
+ {
+     (void)Gfx_Info;
+diff --git a/mupen64plus-video-rice/src/Video.h b/mupen64plus-video-rice/src/Video.h
+index 498d162..d9b8428 100644
+--- a/mupen64plus-video-rice/src/Video.h
++++ b/mupen64plus-video-rice/src/Video.h
+@@ -168,6 +168,7 @@ extern void (*renderCallback)(int);
+ 
+ /* the N64 picture's size, from the VI registers or the ROM's settings */
+ void SetVIScales(void);
++void riceResizeDisplay(unsigned width, unsigned height);
+ extern void _VIDEO_DisplayTemporaryMessage(const char *msg);
+ #ifdef __cplusplus
+ }
+

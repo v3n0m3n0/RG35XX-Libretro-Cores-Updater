@@ -1,0 +1,339 @@
+diff --git a/platform/libretro/libretro.cpp b/platform/libretro/libretro.cpp
+index 589d4f2..a37537d 100644
+--- a/platform/libretro/libretro.cpp
++++ b/platform/libretro/libretro.cpp
+@@ -1,6 +1,7 @@
+ #include <stdio.h>
+ #include <string.h>
+ #include <array>
++#include <vector>
+ 
+ #include "libretro.h"
+ #include "libretro_core_options.h"
+@@ -284,9 +285,18 @@ EXPORT void retro_set_controller_port_device(unsigned port, unsigned device)
+ {
+ }
+ 
++// The cart as the frontend gave it, for reset: a cart loaded from memory has
++// no filename, and reloading by name fell back to the fake08 BIOS shell.
++static std::vector<unsigned char> cartBytes;
++
+ EXPORT void retro_reset()
+ {
+-    _vm->QueueCartChange(_vm->CurrentCartFilename());
++    if (!cartBytes.empty()) {
++        _vm->QueueCartChange(cartBytes.data(), cartBytes.size());
++    }
++    else {
++        _vm->QueueCartChange(_vm->CurrentCartFilename());
++    }
+ }
+ 
+ static std::array<int, 7> buttons
+@@ -508,10 +518,11 @@ EXPORT void retro_run()
+     frame++;
+ }
+ 
+-//lua memory is 2 MB in size. 1 MB enough for non-globals?
++//lua memory is 2 MB in size (fake08 does not enforce it, so a state that
++//does not fit makes the save fail rather than overrun the buffers)
+ //https://www.lexaloffle.com/dl/docs/pico-8_manual.html
+ //section 6.7: Memory
+-#define LUASTATEBUFFSIZE 1024*1024
++#define LUASTATEBUFFSIZE (2*1024*1024)
+ char luaStateBuffer[LUASTATEBUFFSIZE];
+ 
+ EXPORT size_t retro_serialize_size()
+@@ -549,16 +560,24 @@ EXPORT bool retro_serialize(void *data, size_t size)
+     if (log_cb) {
+         log_cb(RETRO_LOG_INFO, "setting up lua state buffer\n");
+     }
+-    char headerBuffer[SAVE_STATE_HEADER_SIZE] = {'f', '8', 0, 1};
+-    memcpy((char*)data, &headerBuffer, SAVE_STATE_HEADER_SIZE);
+-    
+     memset(luaStateBuffer, 0, LUASTATEBUFFSIZE);
+ 
+     if (log_cb) {
+         log_cb(RETRO_LOG_INFO, "serializing lua state\n");
+     }
++    // Before anything is written: a frontend may serialize straight into a
++    // buffer it keeps (a rewind ring), so a failed save must leave it intact.
++    size_t luaStateSize = _vm->serializeLuaState(luaStateBuffer, LUASTATEBUFFSIZE);
++    if (luaStateSize == 0) {
++        if (log_cb) {
++            log_cb(RETRO_LOG_WARN, "lua state does not fit in %d bytes, or failed to persist\n", LUASTATEBUFFSIZE);
++        }
++        return false;
++    }
++
++    char headerBuffer[SAVE_STATE_HEADER_SIZE] = {'f', '8', 0, 1};
++    memcpy((char*)data, &headerBuffer, SAVE_STATE_HEADER_SIZE);
+     size_t offset = SAVE_STATE_HEADER_SIZE;
+-    size_t luaStateSize = _vm->serializeLuaState(luaStateBuffer);
+ 
+     if (log_cb) {
+         log_cb(RETRO_LOG_INFO, "copying lua state size to buffer\n");
+@@ -618,12 +637,19 @@ bool deserialize_legacy(const void *data, size_t size) {
+     }
+     size_t offset = 0;
+     size_t luaStateSize;
++    if (size < sizeof(size_t)) {
++        return false;
++    }
+     memcpy(&luaStateSize, ((char*)data + offset),  sizeof(size_t));
+     offset += sizeof(size_t);
+ 
+     if (log_cb) {
+         log_cb(RETRO_LOG_INFO, "LEGACY got lua state size %d\n", luaStateSize);
+     }
++    if (luaStateSize > LUASTATEBUFFSIZE ||
++        size - offset < luaStateSize + sizeof(PicoRam) + sizeof(audioState_t)) {
++        return false;
++    }
+ 
+     if (log_cb) {
+         log_cb(RETRO_LOG_INFO, "LEGACY copying lua state\n");
+@@ -669,6 +695,9 @@ EXPORT bool retro_unserialize(const void *data, size_t size)
+     if (log_cb) {
+         log_cb(RETRO_LOG_INFO, "copying lua state from buffer to var\n");
+     }
++    if (size < SAVE_STATE_HEADER_SIZE) {
++        return false;
++    }
+     //read header
+     char headerBuffer[SAVE_STATE_HEADER_SIZE];
+     memcpy(&headerBuffer, data, SAVE_STATE_HEADER_SIZE);
+@@ -683,12 +712,26 @@ EXPORT bool retro_unserialize(const void *data, size_t size)
+ 
+     size_t offset = SAVE_STATE_HEADER_SIZE;
+     size_t luaStateSize;
++    if (size - offset < sizeof(size_t)) {
++        return false;
++    }
+     memcpy(&luaStateSize, ((char*)data + offset),  sizeof(size_t));
+     offset += sizeof(size_t);
+ 
+     if (log_cb) {
+         log_cb(RETRO_LOG_INFO, "got lua state size %d\n", luaStateSize);
+     }
++    // Check every size the state claims before restoring any of it.
++    if (luaStateSize > LUASTATEBUFFSIZE ||
++        size - offset < luaStateSize + 2*sizeof(size_t) + sizeof(PicoRam) + sizeof(musicChannel)) {
++        return false;
++    }
++    size_t storedRamSize, storedMusicSize;
++    memcpy(&storedRamSize, ((char*)data + offset + luaStateSize), sizeof(size_t));
++    memcpy(&storedMusicSize, ((char*)data + offset + luaStateSize + sizeof(size_t) + sizeof(PicoRam)), sizeof(size_t));
++    if (storedRamSize != sizeof(PicoRam) || storedMusicSize != sizeof(musicChannel)) {
++        return false;
++    }
+ 
+     if (log_cb) {
+         log_cb(RETRO_LOG_INFO, "copying lua state\n");
+@@ -758,15 +801,26 @@ EXPORT bool retro_load_game(struct retro_game_info const *info)
+         setCartDirectory(containingDir);
+     }
+ 
++    // Load the cart now, not on the first retro_run: a frontend may restore a
++    // state before it runs a frame, and unserialize needs the cart's Lua state.
++    // Queue first for the flags it resets, then do what Vm::Step does with it.
++    bool loaded;
+     if (info->size > 0) {
+         const unsigned char* data = reinterpret_cast<const unsigned char*>(info->data);
+-        _vm->QueueCartChange(data, info->size);
++        cartBytes.assign(data, data + info->size);
++        _vm->QueueCartChange(cartBytes.data(), cartBytes.size());
++        loaded = _vm->LoadCart(cartBytes.data(), cartBytes.size());
+     }
+     else {
++        cartBytes.clear();
+         _vm->QueueCartChange(info->path);
++        loaded = _vm->LoadCart(info->path);
++    }
++    if (loaded) {
++        _vm->vm_run();
+     }
+ 
+-    return true;
++    return loaded;
+ }
+ 
+ EXPORT bool retro_load_game_special(unsigned game_type,
+diff --git a/platform/libretro/libretrohost.cpp b/platform/libretro/libretrohost.cpp
+index 64c4a07..666403a 100644
+--- a/platform/libretro/libretrohost.cpp
++++ b/platform/libretro/libretrohost.cpp
+@@ -26,8 +26,18 @@ static uint8_t stubMouseBtns;
+ 
+ std::string _currentCartDirectory;
+ 
++/* The host frame, counted by setInputState, and whether its buttons were
++ * read yet. A press is kept until the VM reads it: a 30 fps cart reads the
++ * buttons on every other retro_run, so a press that began on the one it
++ * yields on was a btnp the cart never saw, and the next frame's had it as
++ * held only (short taps lost; a long one came late, by btnp's repeat). */
++static uint32_t stubFrame;
++static bool stubRead = true;
++
+ void setInputState(uint8_t kDown, uint8_t kHeld, int16_t mouseX, int16_t mouseY, uint8_t mouseBtns) {
+-    stubCurrKDown = kDown;
++    stubCurrKDown = stubRead ? kDown : (uint8_t)(stubCurrKDown | kDown);
++    stubRead = false;
++    stubFrame = stubFrame + 1 ? stubFrame + 1 : 1;
+     stubCurrKHeld = kHeld;
+     stubMouseX = mouseX;
+     stubMouseY = mouseY;
+@@ -66,7 +76,8 @@ void Host::forceStretch(StretchOption newStretch) {
+ 
+ 
+ InputState_t Host::scanInput(){
+-    return InputState_t {stubCurrKDown, stubCurrKHeld, stubMouseX, stubMouseY, stubMouseBtns, stubCurrKBdown, stubCurrKBkey};
++    stubRead = true;
++    return InputState_t {stubCurrKDown, stubCurrKHeld, stubMouseX, stubMouseY, stubMouseBtns, stubCurrKBdown, stubCurrKBkey, stubFrame};
+ }
+ 
+ bool Host::shouldQuit() {
+diff --git a/source/hostVmShared.h b/source/hostVmShared.h
+index b0e1dc7..0563cb4 100644
+--- a/source/hostVmShared.h
++++ b/source/hostVmShared.h
+@@ -77,6 +77,11 @@ struct InputState_t {
+ 	uint8_t mouseBtnState;
+ 	bool KBdown;
+ 	std::string KBkey;
++	/* Which host frame this is, counted from 1 by a host that counts them
++	 * (libretro); 0 from one that does not. The VM reads the buttons once a
++	 * host frame: a second read in the same frame (flip() after _update)
++	 * would count every held button twice toward btnp's repeat. */
++	uint32_t frame = 0;
+ };
+ 
+ enum PrintMode_t
+diff --git a/source/p8GlobalLuaFunctions.h b/source/p8GlobalLuaFunctions.h
+index 3158b96..02715f3 100644
+--- a/source/p8GlobalLuaFunctions.h
++++ b/source/p8GlobalLuaFunctions.h
+@@ -376,6 +376,10 @@ eris.restore_all = function(persisted)
+   for k,v in pairs(new_symbols) do
+     _G[k] = v
+   end
++  -- __z8_run_cart registers the sandbox from inside the cart coroutine, which
++  -- a restore replaces before it ever runs; without this the VM's nil-global
++  -- fallback keeps reading the previous cart's sandbox (its _update60, say).
++  rawset(debug.getregistry(), "__PICO8_SANDBOX", __cart_sandbox)
+ end
+ 
+ function __z8_strlen(s)
+diff --git a/source/vm.cpp b/source/vm.cpp
+index 63a6a63..1e081b5 100644
+--- a/source/vm.cpp
++++ b/source/vm.cpp
+@@ -171,17 +171,17 @@ bool _initializeLuaState(lua_State* luaState) {
+     // we call this function to establish the default global state of things not to save in the save state
+     // needs to be called after globals are loaded but before the cart is run, or _init is called
+     //TODO: move these calls to the glue code?
+-    // lua_getglobal(luaState, "eris");
+-	// lua_getfield(luaState, -1, "init_persist_all");
++    lua_getglobal(luaState, "eris");
++	lua_getfield(luaState, -1, "init_persist_all");
+ 
+-    // if (lua_pcall(luaState, 0, 0, 0)){
+-    //     Logger_Write("Error setting up lua persistence: %s\n", lua_tostring(luaState, -1));
+-    //     lua_pop(luaState, 1);
+-    //     return false;
+-    // }
++    if (lua_pcall(luaState, 0, 0, 0)){
++        Logger_Write("Error setting up lua persistence: %s\n", lua_tostring(luaState, -1));
++        lua_pop(luaState, 2);
++        return false;
++    }
+ 
+-    // //pop the eris.init_persist_all fuction off the stack now that we're done with it
+-    // lua_pop(luaState, 1);
++    //pop the eris table off the stack now that we're done with it
++    lua_pop(luaState, 1);
+ 
+ 
+     return true;
+@@ -1193,6 +1193,14 @@ void Vm::api_srand(fix32 seed)
+ void Vm::update_buttons() {
+     //get button states from hardware
+     auto inputState = _host->scanInput();
++
++    // Once a host frame: a 30 fps cart's _update and its flip() both read,
++    // and counting a held button twice made btnp repeat at half the delay
++    // and twice the rate. A host that counts no frames (0) reads every time.
++    if (inputState.frame) {
++        if (inputState.frame == _inputFrame) return;
++        _inputFrame = inputState.frame;
++    }
+     
+     // If we just resumed from pause menu, clear input so the button press
+     // that closed the menu doesn't get passed to the cart.
+@@ -1490,7 +1498,8 @@ std::string Vm::getLuaLine(string filename, int linenumber) {
+ }
+ 
+ 
+-size_t Vm::serializeLuaState(char* dest) {
++// Returns 0 when persisting fails or the state does not fit in cap.
++size_t Vm::serializeLuaState(char* dest, size_t cap) {
+     lua_getglobal(_luaState, "eris");
+ 	lua_getfield(_luaState, -1, "persist_all");
+ 
+@@ -1502,6 +1511,10 @@ size_t Vm::serializeLuaState(char* dest) {
+ 
+ 	size_t len;
+ 	const char* result = lua_tolstring(_luaState, -1, &len);
++    if (len > cap) {
++        lua_pop(_luaState, 2);
++        return 0;
++    }
+     memcpy(dest, result, len);
+ 	lua_pop(_luaState, 2);
+ 
+@@ -1509,11 +1522,23 @@ size_t Vm::serializeLuaState(char* dest) {
+ }
+ 
+ void Vm::deserializeLuaState(const char* src, size_t len) {
++    // eris links half-built protos into objects the incremental GC may have
++    // already marked, with no write barrier, so a GC step mid-restore frees
++    // them. Hold the GC until the restore is done.
++    lua_gc(_luaState, LUA_GCSTOP, 0);
+     lua_getglobal(_luaState, "eris");
+ 	lua_getfield(_luaState, -1, "restore_all");
+ 	lua_pushlstring(_luaState, src, len);
+ 
+-	if (lua_pcall(_luaState, 1, 0, 0) != 0) {
++	int status = lua_pcall(_luaState, 1, 0, 0);
++	lua_gc(_luaState, LUA_GCRESTART, 0);
++	// GCRESTART zeroes the GC's debt, so everything the restore allocated -
++	// a whole Lua heap - would never be paid for. Rewind restores every
++	// frame: the old heaps pile up as garbage the GC thinks it does not owe
++	// (Celeste: +170 MB per second of rewind, then multi-second collections).
++	// Collect it now while it is all fresh garbage.
++	lua_gc(_luaState, LUA_GCCOLLECT, 0);
++	if (status != 0) {
+ 		std::string e = lua_tostring(_luaState, -1);
+ 		lua_pop(_luaState, 1);
+ 		return;
+diff --git a/source/vm.h b/source/vm.h
+index 7206d7f..76e40ad 100644
+--- a/source/vm.h
++++ b/source/vm.h
+@@ -41,6 +41,7 @@ class Vm {
+     bool _cartChangeQueued;
+     bool _pauseMenu;
+     bool _clearInputOnResume;
++    uint32_t _inputFrame = 0;   // the host frame the buttons were last read in
+     string _prevCartKey;
+     string _nextCartKey;
+     const unsigned char* _nextCartData;
+@@ -173,7 +174,7 @@ class Vm {
+     string getCartBreadcrumb();
+     string getCartParam();
+ 
+-    size_t serializeLuaState(char* dest);
++    size_t serializeLuaState(char* dest, size_t cap);
+     void deserializeLuaState(const char* src, size_t len);
+ };
+ 

@@ -1,0 +1,155 @@
+diff --git a/libretro.c b/libretro.c
+index aaadf48..ce3c111 100644
+--- a/libretro.c
++++ b/libretro.c
+@@ -75,6 +75,9 @@ static bool hw_rotate_enabled         = false;
+ 
+ static unsigned rotate_joymap = 0;
+ 
++static bool turbo_xy_enabled = false;
++static unsigned turbo_phase_frames = 3;
++
+ static MDFN_Surface *surf   = NULL;
+ static uint16_t *rotate_buf = NULL;
+ 
+@@ -998,6 +1001,31 @@ static void check_variables(int startup)
+          rotate_joymap = 2;
+    }
+ 
++   var.key = "wswan_turbo_xy",
++   var.value = NULL;
++
++   if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
++      turbo_xy_enabled = !strcmp(var.value, "enabled");
++   else
++      turbo_xy_enabled = false;
++
++   var.key = "wswan_turbo_speed",
++   var.value = NULL;
++
++   if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
++   {
++      if (!strcmp(var.value, "2"))
++         turbo_phase_frames = 2;
++      else if (!strcmp(var.value, "4"))
++         turbo_phase_frames = 4;
++      else if (!strcmp(var.value, "6"))
++         turbo_phase_frames = 6;
++      else
++         turbo_phase_frames = 3;
++   }
++   else
++      turbo_phase_frames = 3;
++
+    var.key = "wswan_mono_palette",
+    var.value = NULL;
+ 
+@@ -1156,7 +1184,18 @@ bool retro_load_game_special(unsigned a, const struct retro_game_info *b, size_t
+ 
+ #define MAX_PLAYERS 1
+ #define MAX_BUTTONS 11
++
++/* Turbo: auto-fire in phases of N emulated frames; the phase
++ * length is configurable via the 'wswan_turbo_speed' option
++ * (3 frames ~ 10 presses per second at 60fps) */
++#define TURBO_PHASE_FRAMES_DEFAULT 3
++
++/* input_buf bit positions, matching the button order of map[][] */
++#define WSWAN_INPUT_A 9
++#define WSWAN_INPUT_B 10
++
+ static uint16_t input_buf;
++static uint32_t turbo_counter;
+ 
+ bool retro_load_game(const struct retro_game_info *info)
+ {
+@@ -1227,6 +1266,9 @@ bool retro_load_game(const struct retro_game_info *info)
+    rotate_tall = false;
+    select_pressed_last_frame = false;
+    rotate_joymap = 0;
++   turbo_xy_enabled = false;
++   turbo_phase_frames = TURBO_PHASE_FRAMES_DEFAULT;
++   turbo_counter = 0;
+ 
+    check_variables(false);
+ 
+@@ -1376,6 +1418,38 @@ static void update_input(void)
+    for (i = 0; i < MAX_BUTTONS; i++)
+       input_buf |= map[joymap][i] != -1u && ((1 << map[joymap][i]) & bitmask) ? (1 << i) : 0;
+ 
++   /* Turbo: hold the turbo button to auto-fire A or B.
++    * Each keymap gets the pair of buttons it leaves unused:
++    * landscape maps turbo to X/Y, portrait maps it to L2/R2
++    * (portrait claims X/Y as X Cursor directions and puts
++    * A/B on L/R). Disabled by default to preserve dual-D-pad games. */
++   if (turbo_xy_enabled)
++   {
++      unsigned turbo_a_key, turbo_b_key;
++      bool turbo_phase;
++
++      if (!joymap)
++      {
++         turbo_a_key = RETRO_DEVICE_ID_JOYPAD_X;
++         turbo_b_key = RETRO_DEVICE_ID_JOYPAD_Y;
++      }
++      else
++      {
++         turbo_a_key = RETRO_DEVICE_ID_JOYPAD_L2;
++         turbo_b_key = RETRO_DEVICE_ID_JOYPAD_R2;
++      }
++
++      turbo_phase = (turbo_counter++ / turbo_phase_frames) & 1;
++
++      if (turbo_phase)
++      {
++         if (bitmask & (1 << turbo_a_key))
++            input_buf |= 1 << WSWAN_INPUT_A;
++         if (bitmask & (1 << turbo_b_key))
++            input_buf |= 1 << WSWAN_INPUT_B;
++      }
++   }
++
+ #ifdef MSB_FIRST
+    u.s = input_buf;
+    input_buf = u.b[0] | u.b[1] << 8;
+diff --git a/libretro_core_options.h b/libretro_core_options.h
+index e998609..658772e 100644
+--- a/libretro_core_options.h
++++ b/libretro_core_options.h
+@@ -332,6 +332,36 @@ struct retro_core_option_v2_definition option_defs_us[] = {
+       },
+       "auto",
+    },
++   {
++      "wswan_turbo_xy",
++      "A/B Turbo Buttons",
++      NULL,
++      "When enabled, holding the turbo button auto-fires A or B; the physical A/B buttons remain fully usable. The turbo buttons depend on the button mapping: X/Y with the landscape mapping, L2/R2 with the portrait mapping (which uses X/Y as X-Cursor directions). Disabled by default. Set the auto-fire frequency with 'Turbo Speed'.",
++      NULL,
++      NULL,
++      {
++         { "disabled", NULL },
++         { "enabled",  NULL },
++         { NULL, NULL },
++      },
++      "disabled",
++   },
++   {
++      "wswan_turbo_speed",
++      "Turbo Speed",
++      NULL,
++      "Set the auto-fire frequency of the turbo buttons, in presses per second (at 60fps; scales with the emulated refresh rate).",
++      NULL,
++      NULL,
++      {
++         { "2", "Fast (15 Hz)" },
++         { "3", "Normal (10 Hz)" },
++         { "4", "Slow (7.5 Hz)" },
++         { "6", "Very Slow (5 Hz)" },
++         { NULL, NULL },
++      },
++      "3",
++   },
+    {
+       "wswan_mono_palette",
+       "Color Palette",

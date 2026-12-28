@@ -1,0 +1,739 @@
+diff --git a/core/hw/aica/sgc_if.cpp b/core/hw/aica/sgc_if.cpp
+index 3d5de0b..cb449dd 100644
+--- a/core/hw/aica/sgc_if.cpp
++++ b/core/hw/aica/sgc_if.cpp
+@@ -298,8 +298,10 @@ enum _EG_state
+ */
+ 
+ struct ChannelEx;
++typedef void (*BatchStepFP)(ChannelEx* ch, SampleType* mxlr);
+ 
+ static void (* STREAM_STEP_LUT[5][2][2])(ChannelEx* ch);
++static BatchStepFP BATCH_STEP_LUT[5][2][2];
+ static void (* STREAM_INITAL_STEP_LUT[5])(ChannelEx* ch);
+ static void (* AEG_STEP_LUT[4])(ChannelEx* ch);
+ static void (* FEG_STEP_LUT[4])(ChannelEx* ch);
+@@ -361,6 +363,7 @@ struct ChannelEx
+ 	void (* StepFEG)(ChannelEx* ch);
+ 	void (* StepStream)(ChannelEx* ch);
+ 	void (* StepStreamInitial)(ChannelEx* ch);
++	BatchStepFP StepBatch;
+ 	
+ 	struct
+ 	{
+@@ -602,6 +605,7 @@ struct ChannelEx
+ 
+ 		StepStream=STREAM_STEP_LUT[fmt][ccd->LPCTL][ccd->LPSLNK];
+ 		StepStreamInitial=STREAM_INITAL_STEP_LUT[fmt];
++		StepBatch=BATCH_STEP_LUT[fmt][ccd->LPCTL][ccd->LPSLNK];
+ 	}
+ 	//SA,PCMS
+ 	void UpdateSA()
+@@ -1157,6 +1161,67 @@ void FegStep(ChannelEx* ch)
+    }
+ }
+ 
++
++template<s32 PCMS, u32 LPCTL, u32 LPSLNK>
++static void StepBatch32(ChannelEx* ch, SampleType* mxlr)
++{
++	const bool voff = (ch->ccd->VOFF == 1);
++	const bool fegActive = ch->FEG.active;
++	const u32 dlAtt = ch->VolMix.DLAtt;
++	const u32 drAtt = ch->VolMix.DRAtt;
++	const u32 dspAtt = ch->VolMix.DSPAtt;
++
++	for (int i = 0; i < 32; i++)
++	{
++		if (!ch->enabled)
++			return;
++
++		SampleType sample = ch->InterpolateSample();
++		if (fegActive)
++		{
++			u32 fv = ch->FEG.GetValue();
++			s32 f = (((fv & 0xFF) | 0x100) << 4) >> ((fv >> 8) ^ 0x1F);
++			f = std::max(1, f);
++			sample = f * sample + (0x2000 - f + ch->FEG.q) * ch->FEG.prev1 - ch->FEG.q * ch->FEG.prev2;
++			sample >>= 13;
++			clip16(sample);
++			ch->FEG.prev2 = ch->FEG.prev1;
++			ch->FEG.prev1 = sample;
++		}
++
++		u32 ofsatt;
++		if (voff)
++			ofsatt = 0;
++		else
++		{
++			ofsatt = ch->lfo.alfo + (ch->AEG.GetValue() >> 2);
++			ofsatt = std::min(ofsatt, (u32)255);
++		}
++		u32 const max_att = ((16 << 4) - 1) - ofsatt;
++		s32* logtable = ofsatt + tl_lut;
++		SampleType oLeft = FPMul(sample, logtable[std::min(dlAtt, max_att)], 15);
++		SampleType oRight = FPMul(sample, logtable[std::min(drAtt, max_att)], 15);
++		SampleType oDsp = FPMul(sample, logtable[std::min(dspAtt, max_att)], 11);
++
++		if (oLeft + oRight == 0)
++			oLeft = oRight = oDsp;
++		mxlr[i * 2 + 0] += oLeft;
++		mxlr[i * 2 + 1] += oRight;
++
++		switch (ch->AEG.state)
++		{
++		case EG_Attack:  AegStep<0>(ch); break;
++		case EG_Decay1:  AegStep<1>(ch); break;
++		case EG_Decay2:  AegStep<2>(ch); break;
++		case EG_Release: AegStep<3>(ch); break;
++		}
++		if (fegActive)
++			ch->StepFEG(ch);
++		StreamStep<PCMS, LPCTL, LPSLNK>(ch);
++		ch->lfo.Step(ch);
++	}
++}
++
+ static void staticinitialise()
+ {
+ 	STREAM_STEP_LUT[0][0][0]=&StreamStep<0,0,0>;
+@@ -1183,6 +1248,30 @@ static void staticinitialise()
+ 	STREAM_STEP_LUT[3][1][1]=&StreamStep<3,1,1>;
+ 	STREAM_STEP_LUT[4][1][1]=&StreamStep<-1,1,1>;
+ 
++	BATCH_STEP_LUT[0][0][0]=&StepBatch32<0,0,0>;
++	BATCH_STEP_LUT[1][0][0]=&StepBatch32<1,0,0>;
++	BATCH_STEP_LUT[2][0][0]=&StepBatch32<2,0,0>;
++	BATCH_STEP_LUT[3][0][0]=&StepBatch32<3,0,0>;
++	BATCH_STEP_LUT[4][0][0]=&StepBatch32<-1,0,0>;
++
++	BATCH_STEP_LUT[0][0][1]=&StepBatch32<0,0,1>;
++	BATCH_STEP_LUT[1][0][1]=&StepBatch32<1,0,1>;
++	BATCH_STEP_LUT[2][0][1]=&StepBatch32<2,0,1>;
++	BATCH_STEP_LUT[3][0][1]=&StepBatch32<3,0,1>;
++	BATCH_STEP_LUT[4][0][1]=&StepBatch32<-1,0,1>;
++
++	BATCH_STEP_LUT[0][1][0]=&StepBatch32<0,1,0>;
++	BATCH_STEP_LUT[1][1][0]=&StepBatch32<1,1,0>;
++	BATCH_STEP_LUT[2][1][0]=&StepBatch32<2,1,0>;
++	BATCH_STEP_LUT[3][1][0]=&StepBatch32<3,1,0>;
++	BATCH_STEP_LUT[4][1][0]=&StepBatch32<-1,1,0>;
++
++	BATCH_STEP_LUT[0][1][1]=&StepBatch32<0,1,1>;
++	BATCH_STEP_LUT[1][1][1]=&StepBatch32<1,1,1>;
++	BATCH_STEP_LUT[2][1][1]=&StepBatch32<2,1,1>;
++	BATCH_STEP_LUT[3][1][1]=&StepBatch32<3,1,1>;
++	BATCH_STEP_LUT[4][1][1]=&StepBatch32<-1,1,1>;
++
+ 	STREAM_INITAL_STEP_LUT[0]=&StepDecodeSampleInitial<0>;
+ 	STREAM_INITAL_STEP_LUT[1]=&StepDecodeSampleInitial<1>;
+ 	STREAM_INITAL_STEP_LUT[2]=&StepDecodeSampleInitial<2>;
+@@ -1353,24 +1442,10 @@ void AICA_Sample32()
+ 
+ 	//Generate 32 samples for each channel, before moving to next channel
+ 	//much more cache efficient !
+-	u32 sg=0;
+ 	for (int ch = 0; ch < 64; ch++)
+ 	{
+-		for (int i=0;i<32;i++)
+-		{
+-			SampleType oLeft,oRight,oDsp;
+-			//stop working on this channel if its turned off ...
+-			if (!Chans[ch].Step(oLeft, oRight, oDsp))
+-				break;
+-
+-			sg++;
+-
+-         if (oLeft + oRight == 0)
+-            oLeft = oRight = oDsp;
+-
+-			mxlr[i*2+0] += oLeft;
+-			mxlr[i*2+1] += oRight;
+-		}
++		if (Chans[ch].enabled)
++			Chans[ch].StepBatch(&Chans[ch], mxlr);
+ 	}
+ 	//OK , generated all Channels  , now DSP/ect + final mix ;p
+ 	//CDDA EXTS input
+diff --git a/core/hw/pvr/ta_ctx.h b/core/hw/pvr/ta_ctx.h
+index befdad4..12af75d 100644
+--- a/core/hw/pvr/ta_ctx.h
++++ b/core/hw/pvr/ta_ctx.h
+@@ -115,6 +115,7 @@ struct rend_context
+ 	f32 fZ_max;
+ 
+ 	bool Overrun;
++	bool invalidVerts;
+ 	bool isRTT;
+ 
+    bool isRenderFramebuffer;
+@@ -149,6 +150,7 @@ struct rend_context
+       render_passes.Clear();
+ 
+ 		Overrun=false;
++		invalidVerts=false;
+ 		fZ_min= 1000000.0f;
+ 		fZ_max= 1.0f;
+       isRenderFramebuffer = false;
+diff --git a/core/hw/pvr/ta_vtx.cpp b/core/hw/pvr/ta_vtx.cpp
+index a233a62..cbd096d 100644
+--- a/core/hw/pvr/ta_vtx.cpp
++++ b/core/hw/pvr/ta_vtx.cpp
+@@ -802,10 +802,25 @@ private:
+ 		poly_float_color(FaceBaseColor1, FaceColor1);
+ 	}
+ 
++	static inline bool is_vertex_inf_fast(const Vertex& vtx)
++	{
++		return std::isnan(vtx.x) || fabsf(vtx.x) > 3.4e37f
++				|| std::isnan(vtx.y) || fabsf(vtx.y) > 3.4e37f
++				|| std::isnan(vtx.z) || vtx.z < 0.f || vtx.z > 3.4e37f;
++	}
++
++	static void warn_null_pp(const char* where)
++	{
++		static int null_pp_warned = 0;
++		if (++null_pp_warned <= 5)
++			WARN_LOG(PVR, "NULL CurrentPP/CurrentPPlist in %s (skipped)", where);
++	}
++
+ 	//Poly Strip handling
+ 	__forceinline
+ 		static void EndPolyStrip()
+ 	{
++		if (!CurrentPP || !CurrentPPlist) { warn_null_pp("EndPolyStrip"); return; }
+ 		CurrentPP->count = vdrc.verts.used() - CurrentPP->first;
+ 
+ 		if (CurrentPP->count > 0)
+@@ -836,6 +851,7 @@ private:
+ 		cv->x=vtx->xyz[0];
+ 		cv->y=vtx->xyz[1];
+ 		cv->z=invW;
++		vdrc.invalidVerts |= is_vertex_inf_fast(*cv);
+ 		update_fz(invW);
+ 		return cv;
+ 	}
+@@ -1195,6 +1211,7 @@ private:
+ 	__forceinline
+ 		static void AppendSpriteVertexA(TA_Sprite1A* sv)
+ 	{
++		if (!CurrentPP || !CurrentPPlist) { warn_null_pp("AppendSpriteVertexA"); return; }
+         CurrentPP->count = 4;
+ 
+ 		Vertex* cv = vdrc.verts.Append(4);
+@@ -1214,6 +1231,7 @@ private:
+ 		cv[3].y=sv->y1;
+ 		cv[3].z=sv->z1;
+ 		update_fz(sv->z1);
++		vdrc.invalidVerts |= is_vertex_inf_fast(cv[2]) || is_vertex_inf_fast(cv[3]);
+ 
+ 		cv[1].x=sv->x2;
+ 	}
+@@ -1268,6 +1286,7 @@ private:
+ 	__forceinline
+ 		static void AppendSpriteVertexB(TA_Sprite1B* sv)
+ 	{
++		if (!CurrentPP || !CurrentPPlist) { warn_null_pp("AppendSpriteVertexB"); return; }
+ 		vert_res_base;
+ 		cv-=3;
+ 
+@@ -1285,6 +1304,7 @@ private:
+ 		//sprite_uv(0, u0,v2);//or sprite_uv(u2,v0); ?
+ 
+ 		CaclulateSpritePlane(cv);
++		vdrc.invalidVerts |= is_vertex_inf_fast(cv[0]) || is_vertex_inf_fast(cv[1]);
+ 
+ 		update_fz(cv[0].z);
+ 
+@@ -1402,6 +1422,8 @@ FifoSplitter TAFifo0;
+ int ta_parse_cnt = 0;
+ 
+ //
++
++
+ // Check if a vertex has huge x,y,z values or negative z
+ //
+ static bool is_vertex_inf(const Vertex& vtx)
+@@ -1431,6 +1453,7 @@ static void make_index(const List<PolyParam> *polys, int first, int end, bool me
+ 				&& poly->tcw.full == last_poly->tcw.full
+ 				&& poly->tsp.full == last_poly->tsp.full
+ 				&& poly->isp.full == last_poly->isp.full
++				&& last_poly->count > 0
+ 				// FIXME tcw1, tsp1, tileclip?
+ 				)
+ 		{
+@@ -1444,6 +1467,31 @@ static void make_index(const List<PolyParam> *polys, int first, int end, bool me
+ 			last_poly = poly;
+ 			first_index = ctx->idx.used();
+ 		}
++		if (!ctx->invalidVerts && !ctx->Overrun && poly->count > 0)
++		{
++			const u32 count_after_dupe = ctx->idx.used() - first_index + (dupe_next_vtx ? 1u : 0u);
++			const u32 extra = (dupe_next_vtx ? 1u : 0u) + (count_after_dupe & 1u);
++			if ((int)(extra + poly->count) <= ctx->idx.avail)
++			{
++				u32* dst = ctx->idx.Append(extra + poly->count);
++				for (u32 e = 0; e < extra; e++)
++					*dst++ = poly->first;
++				dupe_next_vtx = false;
++				for (u32 i = 0; i < poly->count; i++)
++					dst[i] = poly->first + i;
++				if (last_poly == poly)
++				{
++					poly->first = first_index;
++					poly->count = ctx->idx.used() - first_index;
++				}
++				else
++				{
++					last_poly->count = ctx->idx.used() - last_poly->first;
++					poly->count = 0;
++				}
++				continue;
++			}
++		}
+ 		int last_good_vtx = -1;
+ 		for (u32 i = 0; i < poly->count; i++)
+ 		{
+@@ -1560,6 +1608,12 @@ bool ta_parse_vdrc(TA_context* ctx)
+ 		int tr_poly_count = 0;
+ 
+ 		PolyParam *bgpp = vd_rc.global_param_op.head();
++		if (vd_rc.verts.used() >= 4)
++		{
++			const Vertex* bgv = vd_rc.verts.head();
++			for (int i = 0; i < 4; i++)
++				vd_rc.invalidVerts |= std::isnan(bgv[i].x) || fabsf(bgv[i].x) > 3.4e37f || std::isnan(bgv[i].y) || fabsf(bgv[i].y) > 3.4e37f || std::isnan(bgv[i].z) || bgv[i].z < 0.f || bgv[i].z > 3.4e37f;
++		}
+ 		if (bgpp->pcw.Texture)
+ 		{
+ 			bgpp->texid = renderer->GetTexture(bgpp->tsp, bgpp->tcw);
+diff --git a/core/libretro/libretro.cpp b/core/libretro/libretro.cpp
+index 1e3eb2b..8163008 100644
+--- a/core/libretro/libretro.cpp
++++ b/core/libretro/libretro.cpp
+@@ -739,12 +739,14 @@ if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+    {
+       if (!strcmp(var.value, "enabled"))
+-         settings.rend.Fog      = true;
++         settings.rend.Fog      = 1;
++      else if (!strcmp(var.value, "fast"))
++         settings.rend.Fog      = 2;
+       else if (!strcmp(var.value, "disabled"))
+-         settings.rend.Fog      = false;
++         settings.rend.Fog      = 0;
+    }
+    else
+-      settings.rend.Fog      = true;
++      settings.rend.Fog      = 1;
+ 
+    if (first_startup)
+    {
+@@ -1085,6 +1087,7 @@ if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+       else
+       {
+          settings.aica.DSPEnabled = false;
++         settings.aica.NoBatch    = 0;
+       }
+    }
+    else if (first_run)
+diff --git a/core/libretro/libretro_core_options.h b/core/libretro/libretro_core_options.h
+index 4b5fff9..31bd795 100644
+--- a/core/libretro/libretro_core_options.h
++++ b/core/libretro/libretro_core_options.h
+@@ -288,6 +288,7 @@ struct retro_core_option_v2_definition option_defs_us[] = {
+       "video",
+       {
+          { "enabled",  NULL },
++         { "fast",     "Fast (Vertex)" },
+          { "disabled", NULL },
+          { NULL, NULL },
+       },
+diff --git a/core/nullDC.cpp b/core/nullDC.cpp
+index 5603534..6571e4f 100644
+--- a/core/nullDC.cpp
++++ b/core/nullDC.cpp
+@@ -539,7 +539,7 @@ void LoadSettings(void)
+ 	settings.rend.MaxFilteredTextureSize = 256;
+ 	settings.pvr.SynchronousRendering	 = 0;
+ #endif
+-	settings.rend.Fog				= true;
++	settings.rend.Fog				= 1;
+ 	settings.rend.AutoExtraDepthScale    = true;
+ 	settings.rend.ExtraDepthScale        = 1.f;
+ 
+diff --git a/core/rend/TexCache.h b/core/rend/TexCache.h
+index bebd59d..e0dd3cf 100644
+--- a/core/rend/TexCache.h
++++ b/core/rend/TexCache.h
+@@ -686,6 +686,8 @@ public:
+ 	u32 custom_width;
+ 	u32 custom_height;
+ 	std::atomic_int custom_load_in_progress;
++	u32 last_used_frame = 0;
++	u32 gpu_bytes = 0;
+ 
+ 	void PrintTextureName();
+ 	virtual std::string GetId() = 0;
+@@ -779,6 +781,7 @@ public:
+ 			texture->tcw = tcw;
+ 		}
+ 
++		texture->last_used_frame = FrameCount;
+ 		return texture;
+ 	}
+ 
+@@ -786,23 +789,62 @@ public:
+ 
+ 	void CollectCleanup()
+ 	{
+-		std::vector<u64> list;
+-
+-		u32 TargetFrame = std::max((u32)120, FrameCount) - 120;
++		constexpr u32 kSoftCapBytes = 32u * 1024u * 1024u;
++		constexpr size_t kMaxDirtyPerFrame = 6;
++		constexpr size_t kMaxCleanPerFrame = 8;
++		static std::vector<u64> dirty_list;
++		static std::vector<std::pair<u32, u64>> clean_cands;
++		dirty_list.clear();
++		clean_cands.clear();
++
++		const u32 target_dirty = std::max((u32)120, FrameCount) - 120;
++		const u32 safe_frame = (FrameCount > 4) ? (FrameCount - 4) : 0;
++		const u32 idle_frame = (FrameCount > 300) ? (FrameCount - 300) : 0;
++		u64 total_bytes = 0;
+ 
+ 		for (const auto& pair : cache)
+ 		{
+-			if (pair.second.dirty && pair.second.dirty < TargetFrame)
+-				list.push_back(pair.first);
++			const u32 b = pair.second.gpu_bytes ? pair.second.gpu_bytes : (pair.second.w * pair.second.h * 2u);
++			total_bytes += b;
++			if (pair.second.dirty && pair.second.dirty < target_dirty)
++			{
++				if (dirty_list.size() < kMaxDirtyPerFrame)
++					dirty_list.push_back(pair.first);
++			}
++			else if (pair.second.dirty == 0 && FrameCount > 4 && pair.second.last_used_frame < safe_frame)
++			{
++				clean_cands.emplace_back(pair.second.last_used_frame, pair.first);
++			}
++		}
+ 
+-			if (list.size() > 5)
+-				break;
++		for (u64 id : dirty_list)
++		{
++			auto it = cache.find(id);
++			if (it != cache.end() && it->second.Delete())
++			{
++				const u32 b = it->second.gpu_bytes ? it->second.gpu_bytes : (it->second.w * it->second.h * 2u);
++				if (total_bytes >= b) total_bytes -= b;
++				cache.erase(it);
++			}
+ 		}
+ 
+-		for (u64 id : list)
++		if (!clean_cands.empty() && (total_bytes > kSoftCapBytes || (idle_frame > 0)))
+ 		{
+-			if (cache[id].Delete())
+-				cache.erase(id);
++			const size_t n = std::min(kMaxCleanPerFrame, clean_cands.size());
++			std::partial_sort(clean_cands.begin(), clean_cands.begin() + n, clean_cands.end());
++			for (size_t i = 0; i < n; i++)
++			{
++				const u32 age_frame = clean_cands[i].first;
++				if (total_bytes <= kSoftCapBytes && !(idle_frame > 0 && age_frame < idle_frame))
++					break;
++				auto it = cache.find(clean_cands[i].second);
++				if (it != cache.end() && it->second.Delete())
++				{
++					const u32 b = it->second.gpu_bytes ? it->second.gpu_bytes : (it->second.w * it->second.h * 2u);
++					if (total_bytes >= b) total_bytes -= b;
++					cache.erase(it);
++				}
++			}
+ 		}
+ 	}
+ 
+diff --git a/core/rend/gles/gldraw.cpp b/core/rend/gles/gldraw.cpp
+index 29a9539..b239855 100644
+--- a/core/rend/gles/gldraw.cpp
++++ b/core/rend/gles/gldraw.cpp
+@@ -132,7 +132,8 @@ __forceinline
+ 								  gp->tcw.PixelFmt == PixelBumpMap,
+ 								  color_clamp,
+ 								  ShaderUniforms.trilinear_alpha != 1.f,
+-								  palette);
++								  palette,
++								  (settings.rend.Fog == 2) && (fog_ctrl == 0 || fog_ctrl == 3));
+ 
+ 	glcache.UseProgram(CurrentShader->program);
+ 	if (CurrentShader->trilinear_alpha != -1)
+@@ -268,7 +269,8 @@ static std::vector<SortTrigDrawParam> pidx_sort;
+ 
+ static void SortTriangles(int first, int count)
+ {
+-	std::vector<u32> vidx_sort;
++	static std::vector<u32> vidx_sort;
++	vidx_sort.clear();
+ 	GenSorted(first, count, pidx_sort, vidx_sort);
+ 
+ 	//Upload to GPU if needed
+@@ -278,14 +280,13 @@ static void SortTriangles(int first, int count)
+ 		glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, gl.vbo.idxs2); glCheck();
+ 		if (gl.index_type == GL_UNSIGNED_SHORT)
+ 		{
+-			static bool overrun;
+-			static List<u16> short_vidx;
+-			if (short_vidx.daty != NULL)
+-				short_vidx.Free();
+-			short_vidx.Init(vidx_sort.size(), &overrun, NULL);
+-			for (u32 i = 0; i < vidx_sort.size(); i++)
+-				*(short_vidx.Append()) = vidx_sort[i];
+-			glBufferData(GL_ELEMENT_ARRAY_BUFFER, short_vidx.bytes(), short_vidx.head(), GL_STREAM_DRAW);
++			static std::vector<u16> short_vidx;
++			const size_t n = vidx_sort.size();
++			short_vidx.resize(n);
++			u16 *dst = short_vidx.data();
++			for (size_t i = 0; i < n; i++)
++				dst[i] = (u16)vidx_sort[i];
++			glBufferData(GL_ELEMENT_ARRAY_BUFFER, n * sizeof(u16), dst, GL_STREAM_DRAW);
+ 		}
+ 		else
+ 			glBufferData(GL_ELEMENT_ARRAY_BUFFER, vidx_sort.size() * sizeof(u32), &vidx_sort[0], GL_STREAM_DRAW);
+diff --git a/core/rend/gles/gles.cpp b/core/rend/gles/gles.cpp
+index 86df5f2..003600d 100644
+--- a/core/rend/gles/gles.cpp
++++ b/core/rend/gles/gles.cpp
+@@ -29,6 +29,7 @@ float fb_scale_x, fb_scale_y;
+ static const char* VertexShaderSource = R"(%s
+ #define TARGET_GL %s
+ #define pp_Gouraud %d
++#define FastFog %d
+ 
+ #define GLES2 0
+ #define GLES3 1
+@@ -70,7 +71,9 @@ in mediump vec2  in_uv;
+ INTERPOLATION out lowp vec4 vtx_base;
+ INTERPOLATION out lowp vec4 vtx_offs;
+               out mediump vec2 vtx_uv;
+-#if TARGET_GL == GLES2
++#if TARGET_GL == GLES2 && FastFog == 1
++              out mediump vec2 fog_uv;
++#elif TARGET_GL == GLES2
+               out highp float fog_depth;
+ #endif 
+ 
+@@ -83,8 +86,16 @@ void main()
+ 	vpos.w = 1.0 / vpos.z;
+ #if TARGET_GL != GLES2
+    vpos.z = vpos.w;
++#else
++#if FastFog == 1
++   highp float fz = clamp(vpos.z * sp_FOG_DENSITY, 1.0, 255.9999);
++   mediump float fexp = floor(log2(fz));
++   highp float fm = fz * 16.0 / exp2(fexp) - 16.0;
++   highp float fidx = fexp * 16.0 + fm;
++   fog_uv = vec2((min(fidx, 127.0) + 0.5) / 128.0, 0.75 - 0.5 * max(fidx - 127.0, 0.0));
+ #else
+    fog_depth = vpos.z * sp_FOG_DENSITY;
++#endif
+    vpos.z=depth_scale.x+depth_scale.y*vpos.w; 
+ #endif
+ 	vpos.xy *= vpos.w;
+@@ -109,6 +120,7 @@ R"(%s
+ #define FogClamping %d
+ #define pp_TriLinear %d
+ #define pp_Palette %d
++#define FastFog %d
+ 
+ #define PI 3.1415926
+ 
+@@ -163,12 +175,17 @@ uniform mediump int palette_index;
+ INTERPOLATION in lowp vec4 vtx_base;
+ INTERPOLATION in lowp vec4 vtx_offs;
+ in mediump vec2 vtx_uv;
+-#if TARGET_GL == GLES2
++#if TARGET_GL == GLES2 && FastFog == 1
++in mediump vec2 fog_uv;
++#elif TARGET_GL == GLES2
+ in highp float fog_depth;
+ #endif
+ 
+ lowp float fog_mode2(highp float w)
+ {
++#if TARGET_GL == GLES2 && FastFog == 1
++	return texture(fog_table, fog_uv).FOG_CHANNEL;
++#else
+ #if TARGET_GL == GLES2
+ 	highp float z = clamp(fog_depth, 1.0, 255.9999);
+ #else
+@@ -179,6 +196,7 @@ lowp float fog_mode2(highp float w)
+ 	mediump float idx = floor(m) + exp * 16.0 + 0.5;
+ 	highp vec4 fog_coef = texture(fog_table, vec2(idx / 128.0, 0.75 - (m - floor(m)) / 2.0));
+ 	return fog_coef.FOG_CHANNEL;
++#endif
+ }
+ 
+ highp vec4 fog_clamp(highp vec4 col)
+@@ -340,7 +358,7 @@ glm::mat4 ViewportMatrix;
+ PipelineShader *GetProgram(bool cp_AlphaTest, bool pp_InsideClipping,
+ 		bool pp_Texture, bool pp_UseAlpha, bool pp_IgnoreTexA, u32 pp_ShadInstr, bool pp_Offset,
+ 		u32 pp_FogCtrl, bool pp_Gouraud, bool pp_BumpMap, bool fog_clamping, bool trilinear,
+-		bool palette)
++		bool palette, bool fast_fog)
+ {
+ 	u32 rv=0;
+ 
+@@ -357,6 +375,7 @@ PipelineShader *GetProgram(bool cp_AlphaTest, bool pp_InsideClipping,
+ 	rv<<=1; rv|=fog_clamping;
+ 	rv<<=1; rv|=trilinear;
+ 	rv<<=1; rv|=palette;
++	if (fast_fog) rv |= (1u << 15);
+ 
+ 	PipelineShader *shader = &gl.shaders[rv];
+ 	if (shader->program == 0)
+@@ -374,6 +393,7 @@ PipelineShader *GetProgram(bool cp_AlphaTest, bool pp_InsideClipping,
+ 		shader->fog_clamping = fog_clamping;
+ 		shader->trilinear = trilinear;
+ 		shader->palette = palette;
++		shader->fast_fog = fast_fog;
+ 		CompilePipelineShader(shader);
+ 	}
+ 
+@@ -556,7 +576,7 @@ bool CompilePipelineShader(	PipelineShader* s)
+ {
+ 	char vshader[8192];
+ 
+-	int rc = sprintf(vshader, VertexShaderSource, gl.glsl_version_header, gl.gl_version, s->pp_Gouraud);
++	int rc = sprintf(vshader, VertexShaderSource, gl.glsl_version_header, gl.gl_version, s->pp_Gouraud, (int)s->fast_fog);
+ 	verify(rc + 1 <= (int)sizeof(vshader));
+ 
+ 	char pshader[8192];
+@@ -564,7 +584,7 @@ bool CompilePipelineShader(	PipelineShader* s)
+ 	rc = sprintf(pshader,PixelPipelineShader, gl.glsl_version_header, gl.gl_version,
+                 s->cp_AlphaTest,s->pp_InsideClipping,s->pp_UseAlpha,
+                 s->pp_Texture,s->pp_IgnoreTexA,s->pp_ShadInstr,s->pp_Offset,s->pp_FogCtrl, s->pp_Gouraud, s->pp_BumpMap,
+-				s->fog_clamping, s->trilinear, s->palette);
++				s->fog_clamping, s->trilinear, s->palette, (int)s->fast_fog);
+ 	verify(rc + 1 <= (int)sizeof(pshader));
+ 
+ 	s->program=gl_CompileAndLink(vshader, pshader);
+@@ -702,7 +722,7 @@ static bool gl_create_resources(void)
+    findGLVersion();
+ 
+    char vshader[8192];
+-   sprintf(vshader, VertexShaderSource, gl.glsl_version_header, gl.gl_version, 1);
++   sprintf(vshader, VertexShaderSource, gl.glsl_version_header, gl.gl_version, 1, 0);
+    char fshader[8192];
+ 	sprintf(fshader, ModifierVolumeShader, gl.glsl_version_header, gl.gl_version);
+ 
+@@ -777,14 +797,14 @@ static void upload_vertex_indices()
+ {
+ 	if (gl.index_type == GL_UNSIGNED_SHORT)
+ 	{
+-		static bool overrun;
+-		static List<u16> short_idx;
+-		if (short_idx.daty != NULL)
+-			short_idx.Free();
+-		short_idx.Init(pvrrc.idx.used(), &overrun, NULL);
+-		for (u32 *p = pvrrc.idx.head(); p < pvrrc.idx.LastPtr(0); p++)
+-			*(short_idx.Append()) = *p;
+-		glBufferData(GL_ELEMENT_ARRAY_BUFFER, short_idx.bytes(), short_idx.head(), GL_STREAM_DRAW);
++		static std::vector<u16> short_idx;
++		const u32 n = pvrrc.idx.used();
++		short_idx.resize(n);
++		const u32 *src = pvrrc.idx.head();
++		u16 *dst = short_idx.data();
++		for (u32 i = 0; i < n; i++)
++			dst[i] = (u16)src[i];
++		glBufferData(GL_ELEMENT_ARRAY_BUFFER, n * sizeof(u16), dst, GL_STREAM_DRAW);
+ 	}
+ 	else
+ 		glBufferData(GL_ELEMENT_ARRAY_BUFFER,pvrrc.idx.bytes(),pvrrc.idx.head(),GL_STREAM_DRAW);
+diff --git a/core/rend/gles/gles.h b/core/rend/gles/gles.h
+index 716484b..23ff71a 100644
+--- a/core/rend/gles/gles.h
++++ b/core/rend/gles/gles.h
+@@ -71,6 +71,7 @@ struct PipelineShader
+ 	bool fog_clamping;
+ 	bool trilinear;
+ 	bool palette;
++	bool fast_fog;
+ };
+ 
+ 
+@@ -97,6 +98,8 @@ struct gl_ctx
+ 	struct
+ 	{
+ 		u32 TexAddr;
++		u32 fbw2;
++		u32 fbh2;
+ 		GLuint depthb;
+ 		GLuint tex;
+ 		GLuint fbo;
+@@ -151,7 +154,7 @@ void DrawFramebuffer();
+ PipelineShader *GetProgram(bool cp_AlphaTest, bool pp_InsideClipping,
+ 		bool pp_Texture, bool pp_UseAlpha, bool pp_IgnoreTexA, u32 pp_ShadInstr, bool pp_Offset,
+ 		u32 pp_FogCtrl, bool pp_Gouraud, bool pp_BumpMap, bool fog_clamping, bool trilinear,
+-		bool palette);
++		bool palette, bool fast_fog = false);
+ void vertex_buffer_unmap(void);
+ 
+ void findGLVersion();
+diff --git a/core/rend/gles/gltex.cpp b/core/rend/gles/gltex.cpp
+index 26a1d91..489a09d 100644
+--- a/core/rend/gles/gltex.cpp
++++ b/core/rend/gles/gltex.cpp
+@@ -137,6 +137,9 @@ void TextureCacheData::UploadToGPU(int width, int height, u8 *temp_tex_buffer, b
+ 			if (mipmapped)
+ 				glGenerateMipmap(GL_TEXTURE_2D);
+ 	}
++		gpu_bytes = (u32)width * (u32)height * bytes_per_pixel;
++		if (mipmapped || mipmapsIncluded)
++			gpu_bytes += gpu_bytes / 3;
+ 		glCheck();
+ 	}
+ 	else {
+@@ -178,8 +181,9 @@ bool TextureCacheData::Delete()
+ 
+ 	if (texID) {
+ 		glcache.DeleteTextures(1, &texID);
++		texID = 0;
+ 	}
+-	
++	gpu_bytes = 0;
+ 	return true;
+ }
+ 
+@@ -222,6 +226,8 @@ void BindRTT(u32 addy, u32 fbw, u32 fbh, u32 channels, u32 fmt)
+ 		m_i32TexSize by m_i32TexSize.
+ 	*/
+ 
++	gl.rtt.fbw2 = fbw2;
++	gl.rtt.fbh2 = fbh2;
+ 	glRenderbufferStorage(RARCH_GL_RENDERBUFFER, RARCH_GL_DEPTH24_STENCIL8, fbw2, fbh2);
+ 
+ 	/* Create a texture for rendering to */
+@@ -342,6 +348,7 @@ void ReadRTTBuffer() {
+     	else
+     		texture_data->Create();
+     	texture_data->texID = gl.rtt.tex;
++    	texture_data->gpu_bytes = gl.rtt.fbw2 * gl.rtt.fbh2 * (fb_packmode == 1 ? 2u : 4u);
+     	texture_data->dirty = 0;
+       libCore_vramlock_Lock(texture_data->sa_tex, texture_data->sa + texture_data->size - 1, texture_data);
+     }
+diff --git a/core/types.h b/core/types.h
+index 9557ca7..ca9255d 100644
+--- a/core/types.h
++++ b/core/types.h
+@@ -540,7 +540,7 @@ struct settings_t
+ 		bool TranslucentPolygonDepthMask;
+ 		bool ModifierVolumes;
+ 		bool Clipping;
+-		bool Fog;
++		int Fog;
+ 		int TextureUpscale;
+ 		int MaxFilteredTextureSize;
+ 		bool AutoExtraDepthScale;
