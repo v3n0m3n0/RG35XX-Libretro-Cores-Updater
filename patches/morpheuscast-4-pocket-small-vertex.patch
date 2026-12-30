@@ -1,0 +1,128 @@
+diff --git a/core/hw/pvr/ta_ctx.h b/core/hw/pvr/ta_ctx.h
+index 12af75d..9f2108d 100644
+--- a/core/hw/pvr/ta_ctx.h
++++ b/core/hw/pvr/ta_ctx.h
+@@ -9,6 +9,10 @@ void* OS_aligned_malloc(size_t align, size_t size);
+ // helper for 32 byte aligned memory de-allocation
+ void OS_aligned_free(void *ptr);
+ 
++#if !defined(SMALL_VERTEX) && defined(HAVE_OPENGLES2)
++#define SMALL_VERTEX 1
++#endif
++
+ //Vertex storage types
+ struct Vertex
+ {
+@@ -19,12 +23,17 @@ struct Vertex
+ 
+ 	float u,v;
+ 
+-   // Two volumes format
++#ifndef SMALL_VERTEX
++   // Two volumes format (unused by GLES2 renderer)
+ 	u8 col1[4];
+ 	u8 spc1[4];
+ 
+ 	float u1,v1;
++#endif
+ };
++#ifdef SMALL_VERTEX
++static_assert(sizeof(Vertex) == 28, "Unexpected SMALL_VERTEX size");
++#endif
+ 
+ struct PolyParam
+ {
+@@ -199,7 +208,11 @@ struct TA_context
+ 	void Alloc()
+ 	{
+       unsigned modtrig_size = 16384;
++#ifdef SMALL_VERTEX
++      unsigned    vert_size = 2688*1024; // ~98k vtx/frame at 28 B/vtx
++#else
+       unsigned    vert_size = 4*1024*1024; //up to 4 mb of vtx data/frame = ~ 96k vtx/frame
++#endif
+       tad.Reset((u8*)OS_aligned_malloc(32, TA_DATA_SIZE));
+ 
+ 		rend.verts.InitBytes(vert_size,&rend.Overrun, "verts"); 
+diff --git a/core/hw/pvr/ta_vtx.cpp b/core/hw/pvr/ta_vtx.cpp
+index cbd096d..0c19e16 100644
+--- a/core/hw/pvr/ta_vtx.cpp
++++ b/core/hw/pvr/ta_vtx.cpp
+@@ -871,6 +871,10 @@ private:
+ 		cv->u = f16(vtx->u_name);\
+ 		cv->v = f16(vtx->v_name);
+ 
++#ifdef SMALL_VERTEX
++   #define vert_uv1_32(u_name,v_name) do { (void)cv; (void)vtx; } while (0)
++   #define vert_uv1_16(u_name,v_name) do { (void)cv; (void)vtx; } while (0)
++#else
+    #define vert_uv1_32(u_name,v_name) \
+ 		cv->u1 = (vtx->u_name);\
+ 		cv->v1 = (vtx->v_name);
+@@ -878,6 +882,7 @@ private:
+ 	#define vert_uv1_16(u_name,v_name) \
+ 		cv->u1 = f16(vtx->u_name);\
+ 		cv->v1 = f16(vtx->v_name);
++#endif
+ 
+ 		//Color conversions
+ 	#define vert_packed_color_(to,src) \
+@@ -889,6 +894,10 @@ private:
+ 		to[3] = (u8)(t);      \
+ 		}
+ 
++#ifdef SMALL_VERTEX
++   #define vert_face_base_color1(baseint) do { (void)cv; (void)vtx; } while (0)
++   #define vert_face_offs_color1(offsint) do { (void)cv; (void)vtx; } while (0)
++#else
+    #define vert_face_base_color1(baseint) \
+ 		{ u32 satint=float_to_satu8(vtx->baseint); \
+ 		cv->col1[0] = FaceBaseColor1[0]*satint/256;  \
+@@ -902,6 +911,7 @@ private:
+ 		cv->spc1[1] = FaceOffsColor1[1]*satint/256;  \
+ 		cv->spc1[2] = FaceOffsColor1[2]*satint/256;  \
+ 		cv->spc1[3] = FaceOffsColor1[3]; }
++#endif
+ 
+ 	#define vert_float_color_(to,a,r,g,b) \
+ 		to[0] = float_to_satu8(r); \
+@@ -1061,7 +1071,9 @@ private:
+ 		vert_cvt_base;
+ 
+ 		vert_packed_color(col,BaseCol0);
++#ifndef SMALL_VERTEX
+ 		vert_packed_color(col1, BaseCol1);
++#endif
+ 	}
+ 
+ 	//(Non-Textured, Intensity,	with Two Volumes)
+@@ -1090,10 +1102,14 @@ private:
+ 	{
+ 		vert_res_base;
+ 
++#ifndef SMALL_VERTEX
+ 		vert_packed_color(col1, BaseCol1);
+ 		vert_packed_color(spc1, OffsCol1);
+ 
+ 		vert_uv1_32(u1, v1);
++#else
++		(void)vtx;
++#endif
+ 	}
+ 
+ 	//(Textured, Packed Color, 16bit UV, with Two Volumes)
+@@ -1112,10 +1128,14 @@ private:
+ 	{
+ 		vert_res_base;
+ 
++#ifndef SMALL_VERTEX
+ 		vert_packed_color(col1, BaseCol1);
+ 		vert_packed_color(spc1, OffsCol1);
+ 
+ 		vert_uv1_16(u1, v1);
++#else
++		(void)vtx;
++#endif
+ 	}
+ 
+ 	//(Textured, Intensity,	with Two Volumes)

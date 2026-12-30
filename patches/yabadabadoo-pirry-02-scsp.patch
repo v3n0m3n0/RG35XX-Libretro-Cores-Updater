@@ -1,0 +1,54 @@
+diff --git a/yabause/src/scsp.c b/yabause/src/scsp.c
+index 0c06a30..57bf6bc 100644
+--- a/yabause/src/scsp.c
++++ b/yabause/src/scsp.c
+@@ -3764,11 +3764,20 @@ scsp_update_slots (s32 *bufL, s32 *bufR, u32 len)
+       scsp_buf_len = len;
+       scsp_buf_pos = 0;
+ 
++      const u8 orig_disll = slot->disll;
++      const u8 orig_dislr = slot->dislr;
++
+       // take effect sound volume if no direct sound volume...
+       if ((slot->disll == 31) && (slot->dislr == 31))
+       {
+          slot->disll = slot->efsll;
+          slot->dislr = slot->efslr;
++         if ((slot->disll == 31) && (slot->dislr == 31) &&
++             (slot->imxl >= SCSP_ENV_HB) && (slot->imxl < 31))
++         {
++            slot->disll = slot->imxl;
++            slot->dislr = slot->imxl;
++         }
+       }
+ 
+       // SCSPLOG("update : VL=%d  VR=%d CNT=%.8X STEP=%.8X\n", slot->disll, slot->dislr, slot->fcnt, slot->finc);
+@@ -3781,6 +3790,9 @@ scsp_update_slots (s32 *bufL, s32 *bufR, u32 len)
+          [(slot->pcm8b == 0) ? 1 : 0]
+          [(slot->disll == 31) ? 0 : 1]
+          [(slot->dislr == 31) ? 0 : 1](slot);
++
++      slot->disll = orig_disll;
++      slot->dislr = orig_dislr;
+    }
+ }
+ 
+@@ -4567,6 +4579,9 @@ scsp_reset (void)
+       slot->ecurp = SCSP_ENV_RELEASE;
+       slot->dislr = slot->disll = 31; // direct level sound off
+       slot->efslr = slot->efsll = 31; // effect level sound off
++      slot->lfofms = 31;              // pitch LFO off
++      slot->lfoems = 31;              // amp LFO off
++      slot->imxl = 31;                // DSP input off
+ 
+ 		// Make sure lfofmw/lfoemw have sane values
+ 		slot->lfofmw = scsp_lfo_sawt_f;
+@@ -6576,6 +6591,8 @@ SoundLoadState (const void * stream, int version, int size)
+ 
+           MemStateRead((void *)&scsp.slot[i].lfofms, sizeof(u8), 1, stream);
+           MemStateRead((void *)&scsp.slot[i].lfoems, sizeof(u8), 1, stream);
++          if (scsp.slot[i].lfofms < 8) scsp.slot[i].lfofms = 31;
++          if (scsp.slot[i].lfoems < 4) scsp.slot[i].lfoems = 31;
+           MemStateRead((void *)&scsp.slot[i].fsft, sizeof(u8), 1, stream);
+ 
+           MemStateRead((void *)&scsp.slot[i].mdl, sizeof(u8), 1, stream);

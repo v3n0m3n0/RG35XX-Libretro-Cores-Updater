@@ -1,0 +1,49 @@
+diff --git a/yabause/src/yabause.c b/yabause/src/yabause.c
+index fa4c488..87c0dc0 100755
+--- a/yabause/src/yabause.c
++++ b/yabause/src/yabause.c
+@@ -159,6 +159,35 @@ void YabauseChangeTiming(int freqtype) {
+ 
+ //////////////////////////////////////////////////////////////////////////////
+ 
++/* Games that break or hang with the default 4 MB RAM cart (from Mednafen ss/db.c via yabasanshiro-pirry).
++   Applied strictly right after Cs2Init and before MappedMemoryInit so no remap is needed. */
++static void CartListApply(yabauseinit_struct *init)
++{
++   static const struct { const char *id; const char *name; int type; } list[] = {
++      { "GS-9123",  NULL,        CART_NONE      }, /* Die Hard Trilogy (JP/EU) */
++      { "T-16103H", NULL,        CART_NONE      }, /* Die Hard Trilogy (US) */
++      { "T-3105G",  NULL,        CART_DRAM8MBIT }, /* Real Bout Garou Densetsu */
++      { "T-99901G", "REAL BOUT", CART_DRAM8MBIT }, /* Real Bout Demo */
++      { "T-3116G",  NULL,        CART_DRAM8MBIT }, /* Samurai Spirits Amakusa Kourin */
++   };
++   unsigned i;
++   if (init->carttype != CART_DRAM32MBIT || cdip == NULL) return;
++   memset(cdip->system, 0, sizeof(cdip->system));
++   Cs2GetIP(0);
++   if (memcmp(cdip->system, "SEGA SEGASATURN", 15) != 0) return;
++   for (i = 0; i < sizeof(list) / sizeof(list[0]); i++) {
++      if (strcmp(cdip->itemnum, list[i].id) != 0) continue;
++      if (list[i].name && strncmp(cdip->gamename, list[i].name, strlen(list[i].name)) != 0) continue;
++      CartDeInit();
++      if (CartInit(init->cartpath, list[i].type) != 0) {
++         CartInit(init->cartpath, CART_DRAM32MBIT);
++         return;
++      }
++      Cs2Area->carttype = list[i].type;
++      return;
++   }
++}
++
+ int YabauseInit(yabauseinit_struct *init)
+ {
+ #ifdef ENABLE_TSUNAMI
+@@ -285,6 +314,8 @@ int YabauseInit(yabauseinit_struct *init)
+       return -1;
+    }
+ 
++   CartListApply(init);
++
+    yabsys.use_scu_dsp_jit = init->use_scu_dsp_jit;
+ 
+    if (ScuInit() != 0)

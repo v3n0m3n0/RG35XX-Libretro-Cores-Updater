@@ -1,0 +1,56 @@
+diff --git a/yabause/src/cs2.c b/yabause/src/cs2.c
+index a7ad46a..f404549 100644
+--- a/yabause/src/cs2.c
++++ b/yabause/src/cs2.c
+@@ -1126,7 +1126,10 @@ void Cs2Exec(u32 timing) {
+       }
+ 
+       if (Cs2Area->_command)
++      {
++         Cs2Area->reg.HIRQ |= CDB_HIRQ_SCDQ;
+          return;
++      }
+ 
+       Cs2Area->status |= CDB_STAT_PERI;
+ 
+@@ -1624,7 +1627,7 @@ void Cs2InitializeCDSystem(void) {
+      val &= ~CDB_HIRQ_DCHG;
+ 
+   doCDReport(Cs2Area->status);
+-  Cs2Area->reg.HIRQ = val | CDB_HIRQ_CMOK | CDB_HIRQ_ESEL;
++  Cs2Area->reg.HIRQ = val | CDB_HIRQ_CMOK | CDB_HIRQ_ESEL | CDB_HIRQ_EFLS | CDB_HIRQ_ECPY | CDB_HIRQ_EHST;
+ }
+ 
+ //////////////////////////////////////////////////////////////////////////////
+@@ -2262,6 +2265,7 @@ void Cs2ResetSelector(void) {
+         memset(Cs2Area->block[i].data, 0, 2352);
+      }
+ 
++     Cs2Area->blockfreespace = MAX_BLOCKS;
+      Cs2Area->isonesectorstored = 0;
+      Cs2Area->datatranstype = CDB_DATATRANSTYPE_INVALID;
+   }
+@@ -2561,6 +2565,9 @@ void Cs2DeleteSectorData(void)
+ 
+    CalcSectorOffsetNumber(dsdbufno, &dsdsectoffset, &dsdsectnum);
+ 
++   if (SectorRangeBad(dsdbufno, dsdsectoffset, dsdsectnum))
++      return;
++
+    for (i = dsdsectoffset; i < (dsdsectoffset+dsdsectnum); i++)
+    {
+       Cs2Area->partition[dsdbufno].size -= Cs2Area->partition[dsdbufno].block[i]->size;
+@@ -4155,7 +4162,12 @@ u8 Cs2GetIP(int autoregion) {
+          cdip->system[16]='\0';
+          memcpy(cdip->company, buf+0x10, 16);
+          cdip->company[16]='\0';
+-         sscanf(buf+0x20, "%s", cdip->itemnum);
++         {
++            char tmp[11];
++            memcpy(tmp, buf+0x20, 0x0A);
++            tmp[10] = '\0';
++            sscanf(tmp, "%s", cdip->itemnum);
++         }
+          memcpy(cdip->version, buf+0x2A, 6);
+          cdip->version[6]='\0';
+          sprintf(cdip->date, "%c%c/%c%c/%c%c%c%c", buf[0x34], buf[0x35], buf[0x36], buf[0x37], buf[0x30], buf[0x31], buf[0x32], buf[0x33]);

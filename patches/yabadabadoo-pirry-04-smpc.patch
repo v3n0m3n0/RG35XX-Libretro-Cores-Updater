@@ -1,0 +1,112 @@
+diff --git a/yabause/src/smpc.c b/yabause/src/smpc.c
+index 8f9c8f8..901a0c3 100644
+--- a/yabause/src/smpc.c
++++ b/yabause/src/smpc.c
+@@ -105,9 +105,13 @@ void SmpcRecheckRegion(void) {
+ 
+ //////////////////////////////////////////////////////////////////////////////
+ 
++static u8 pdr_out[2] = { 0, 0 };
++
+ void SmpcReset(void) {
+    memset((void *)SmpcRegs, 0, sizeof(Smpc));
+    memset((void *)SmpcInternalVars->SMEM, 0, 4);
++   pdr_out[0] = 0;
++   pdr_out[1] = 0;
+ 
+    SmpcRecheckRegion();
+ 
+@@ -537,6 +541,7 @@ void SmpcExec(s32 t) {
+ 
+       SmpcInternalVars->timing -= t;
+       if (SmpcInternalVars->timing <= 0) {
++         SmpcRegs->OREG[31] = SmpcRegs->COMREG;
+          switch(SmpcRegs->COMREG) {
+             case 0x0:
+                SMPCLOG("smpc\t: MSHON not implemented\n");
+@@ -606,8 +611,34 @@ void SmpcExec(s32 t) {
+ 
+ //////////////////////////////////////////////////////////////////////////////
+ 
++static int SmpcDirectPad(int port) {
++   const PortData_struct * d = port ? &PORTDATA2 : &PORTDATA1;
++   u8 ddr, out, keys;
++
++   if (!(SmpcRegs->IOSEL & (1 << port)))
++      return 0;
++   ddr = SmpcRegs->DDR[port] & 0x7F;
++   out = (pdr_out[port] | ~ddr) & 0x7F;   /* lines that are not driven read as 1 */
++   if (d->data[0] == 0xF0) {
++      SmpcRegs->PDR[port] = (pdr_out[port] & 0x80) | out;
++      return 1;
++   }
++   if (d->data[0] != 0xF1 || d->data[1] != PERPAD)
++      return 0;
++   switch (out & 0x60) {
++      case 0x60: keys = 0x4 | (d->data[3] & 0x8); break;      /* L */
++      case 0x40: keys = d->data[2] & 0xF; break;              /* B C A Start */
++      case 0x20: keys = (d->data[2] >> 4) & 0xF; break;       /* directions */
++      default:   keys = (d->data[3] >> 4) & 0xF; break;       /* Z Y X R */
++   }
++   SmpcRegs->PDR[port] = (pdr_out[port] & 0x80) | 0x10 | (out & (ddr | 0x60)) | (keys & ~ddr);
++   return 1;
++}
++
+ u8 FASTCALL SmpcReadByte(SH2_struct *sh, u32 addr) {
+    addr &= 0x7F;
++   if (addr == 0x75 || addr == 0x77)
++      SmpcDirectPad((addr - 0x75) >> 1);
+    return SmpcRegsT[addr >> 1];
+ }
+ 
+@@ -751,6 +782,9 @@ void FASTCALL SmpcWriteByte(SH2_struct *sh, u32 addr, u8 val) {
+          SmpcRegs->SF &= 0x1;
+          return;
+       case 0x75: // PDR1
++         pdr_out[0] = val;
++         if (SmpcDirectPad(0))
++            break;
+          // FIX ME (should support other peripherals)
+          switch (SmpcRegs->DDR[0] & 0x7F) { // Which Control Method do we use?
+             case 0x00:
+@@ -786,7 +820,10 @@ void FASTCALL SmpcWriteByte(SH2_struct *sh, u32 addr, u8 val) {
+                break;
+          }
+ 			break;
+-	  case 0x77: // PDR1
++	  case 0x77: // PDR2
++		  pdr_out[1] = val;
++		  if (SmpcDirectPad(1))
++			  break;
+ 		  // FIX ME (should support other peripherals)
+ 		  switch (SmpcRegs->DDR[1] & 0x7F) { // Which Control Method do we use?
+ 		  case 0x00:
+@@ -818,6 +855,8 @@ void FASTCALL SmpcWriteByte(SH2_struct *sh, u32 addr, u8 val) {
+ 		  }
+ 		  break;
+ 	  case 0x79: // DDR1
++         if (SmpcDirectPad(0))
++            break;
+          switch (SmpcRegs->DDR[0] & 0x7F) { // Which Control Method do we use?
+             case 0x00: // Low Nibble of Peripheral ID
+             case 0x40: // High Nibble of Peripheral ID
+@@ -864,6 +903,9 @@ void FASTCALL SmpcWriteByte(SH2_struct *sh, u32 addr, u8 val) {
+             default: break;
+          }
+          break;
++	  case 0x7B: // DDR2
++		  SmpcDirectPad(1);
++		  break;
+ 	  case 0x7D: // IOSEL
+ 		  SmpcRegs->IOSEL = val;
+ 		  break;
+@@ -950,6 +992,9 @@ int SmpcLoadState(const void * stream, int version, int size)
+    else
+       MemStateRead((void *)SmpcInternalVars, sizeof(SmpcInternal), 1, stream);
+ 
++   pdr_out[0] = SmpcRegs->PDR[0];
++   pdr_out[1] = SmpcRegs->PDR[1];
++
+    // Read ID's of currently emulated peripherals(fix me)
+ 
+    return size;

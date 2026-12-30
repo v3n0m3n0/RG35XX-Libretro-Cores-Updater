@@ -30,7 +30,7 @@ CORE_WHITELIST = [
     "fake08_libretro.so",
 ]
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 
 
 def _verify_arm32_elf(path: pathlib.Path) -> None:
@@ -80,7 +80,7 @@ def main() -> int:
     tmp_zip = out_zip.with_suffix(".zip.tmp")
     with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zout:
         for fname, (data, mode) in sorted(shell_files.items()):
-            zi = zipfile.ZipInfo(fname, date_time=(2026, 12, 28, 0, 0, 0))
+            zi = zipfile.ZipInfo(fname, date_time=(2026, 12, 31, 0, 0, 0))
             zi.create_system = 3
             zi.compress_type = zipfile.ZIP_DEFLATED
             zi.external_attr = ((stat.S_IFREG | mode) & 0xFFFF) << 16
@@ -101,14 +101,14 @@ def main() -> int:
                 "md5": md5,
                 "size": len(data),
             })
-            zi = zipfile.ZipInfo(f"Libretro-Cores-Updater.pak/payload/{core_name}", date_time=(2026, 12, 28, 0, 0, 0))
+            zi = zipfile.ZipInfo(f"Libretro-Cores-Updater.pak/payload/{core_name}", date_time=(2026, 12, 31, 0, 0, 0))
             zi.create_system = 3
             zi.compress_type = zipfile.ZIP_DEFLATED
             zi.external_attr = ((stat.S_IFREG | 0o755) & 0xFFFF) << 16
             zout.writestr(zi, data)
             print(f"  {core_name:36s} {len(data):>10d} B  md5={md5}")
 
-        zi_m = zipfile.ZipInfo("Libretro-Cores-Updater.pak/manifest.json", date_time=(2026, 12, 28, 0, 0, 0))
+        zi_m = zipfile.ZipInfo("Libretro-Cores-Updater.pak/manifest.json", date_time=(2026, 12, 31, 0, 0, 0))
         zi_m.create_system = 3
         zi_m.compress_type = zipfile.ZIP_DEFLATED
         zi_m.external_attr = ((stat.S_IFREG | 0o644) & 0xFFFF) << 16
@@ -116,7 +116,7 @@ def main() -> int:
 
     tmp_zip.replace(out_zip)
     zsha = hashlib.sha256(out_zip.read_bytes()).hexdigest()
-    sums_path.write_text(f"{zsha}  Libretro-Cores-Updater.pak.zip\n", encoding="utf-8")
+    sums_path.write_text(f"{zsha}  Libretro-Cores-Updater.pak.zip\n", encoding="utf-8", newline="\n")
     print(f"[OK] Built {out_zip.name} ({out_zip.stat().st_size} B, SHA-256: {zsha})")
     return 0
 

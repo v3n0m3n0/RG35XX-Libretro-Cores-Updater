@@ -1,0 +1,30 @@
+diff --git a/yabause/src/sh2core.c b/yabause/src/sh2core.c
+index 2d89c98..fde2b76 100644
+--- a/yabause/src/sh2core.c
++++ b/yabause/src/sh2core.c
+@@ -1980,6 +1980,7 @@ void FRTExec(SH2_struct *sh, u32 cycles)
+    // Increment FRC
+    frctemp += ((cycles + sh->frc.leftover) >> sh->frc.shift);
+    sh->frc.leftover = (cycles + sh->frc.leftover) & mask;
++   int frc_overflow = (frctemp > 0xFFFF);
+ 
+    // Check to see if there is or was a Output Compare A match
+    if (frctemp >= sh->onchip.OCRA && frcold < sh->onchip.OCRA)
+@@ -1991,6 +1992,8 @@ void FRTExec(SH2_struct *sh, u32 cycles)
+       // Do we need to clear the FRC?
+       if (sh->onchip.FTCSR & 0x1)
+       {
++         if (sh->onchip.OCRA < 0xFFFF)
++            frc_overflow = 0;
+          frctemp = 0;
+          sh->frc.leftover = 0;
+       }
+@@ -2011,7 +2014,7 @@ void FRTExec(SH2_struct *sh, u32 cycles)
+    }
+ 
+    // If FRC overflows, set overflow flag
+-   if (frctemp > 0xFFFF)
++   if (frc_overflow)
+    {
+       // Do we need to trigger an interrupt?
+       if (sh->onchip.TIER & 0x2)

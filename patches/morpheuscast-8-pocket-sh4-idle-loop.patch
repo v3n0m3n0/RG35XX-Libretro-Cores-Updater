@@ -1,0 +1,787 @@
+diff --git a/Makefile.common b/Makefile.common
+index a2b993d..fdf85dc 100644
+--- a/Makefile.common
++++ b/Makefile.common
+@@ -445,6 +445,7 @@ ifeq ($(DYNAREC_USED), 1)
+ SOURCES_CXX += $(CORE_DIR)/core/hw/sh4/dyna/decoder.cpp \
+ 					$(CORE_DIR)/core/hw/sh4/dyna/driver.cpp \
+ 					$(CORE_DIR)/core/hw/sh4/dyna/blockmanager.cpp \
++					$(CORE_DIR)/core/hw/sh4/dyna/idle_loop.cpp \
+ 					$(CORE_DIR)/core/hw/sh4/dyna/shil.cpp \
+ 					$(CORE_DIR)/core/hw/sh4/dyna/ssa.cpp 
+ endif
+diff --git a/core/hw/sh4/dyna/driver.cpp b/core/hw/sh4/dyna/driver.cpp
+index 2ac494b..09930ce 100644
+--- a/core/hw/sh4/dyna/driver.cpp
++++ b/core/hw/sh4/dyna/driver.cpp
+@@ -19,6 +19,7 @@
+ #include <float.h>
+ 
+ #include "blockmanager.h"
++#include "idle_loop.h"
+ #include "ngen.h"
+ #include "decoder.h"
+ 
+@@ -75,6 +76,7 @@ static void recSh4_ClearCache(void)
+ 	LastAddr=LastAddr_min;
+ 	bm_ResetCache();
+ 	smc_hotspots.clear();
++	idle_loop_reset();
+ 	clear_temp_cache(true);
+ }
+ 
+diff --git a/core/rec-ARM/ngen_arm.S b/core/rec-ARM/ngen_arm.S
+index c0885e7..82dc0ea 100644
+--- a/core/rec-ARM/ngen_arm.S
++++ b/core/rec-ARM/ngen_arm.S
+@@ -159,15 +159,13 @@ CSYM(intc_sched):        @ next_pc _MUST_ be on ram
+     add r9,r9,#SH4_TIMESLICE
+ #endif
+ 	mov r4,lr
+-    bl CSYM(UpdateSystem)
++	mov r0,lr
++	bl CSYM(UpdateSystem_SkipIdle_ARM)
+ 	mov lr,r4
+ 	cmp r0,#0
+ 	bxeq lr			@faster than bxeq r4 (as it should, call stack cache)
+-
+-do_iter:
+-	mov r0,r4
+-	bl CSYM(rdv_DoInterrupts)
+ 	mov r4,r0
++	b CSYM(no_update)
+ 
+ .global CSYM(no_update)
+ HIDDEN(no_update)
+diff --git a/core/hw/sh4/dyna/idle_loop.h b/core/hw/sh4/dyna/idle_loop.h
+new file mode 100644
+index 0000000..0df298f
+--- /dev/null
++++ b/core/hw/sh4/dyna/idle_loop.h
+@@ -0,0 +1,24 @@
++/*
++	This file is part of Flycast.
++
++    Flycast is free software: you can redistribute it and/or modify
++    it under the terms of the GNU General Public License as published by
++    the Free Software Foundation, either version 2 of the License, or
++    (at your option) any later version.
++*/
++#pragma once
++#include "types.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++// Called by ARM32 dynarec intc_sched with host return address inside JIT block.
++// Returns 0 to fast-resume the current block, or a guest SH-4 PC to enter no_update.
++__attribute__((used)) u32 DYNACALL UpdateSystem_SkipIdle_ARM(void* block_code);
++
++#ifdef __cplusplus
++}
++#endif
++
++void idle_loop_reset();
+diff --git a/core/hw/sh4/dyna/idle_loop.cpp b/core/hw/sh4/dyna/idle_loop.cpp
+new file mode 100644
+index 0000000..7240648
+--- /dev/null
++++ b/core/hw/sh4/dyna/idle_loop.cpp
+@@ -0,0 +1,696 @@
++/*
++	This file is part of Flycast.
++
++    Flycast is free software: you can redistribute it and/or modify
++    it under the terms of the GNU General Public License as published by
++    the Free Software Foundation, either version 2 of the License, or
++    (at your option) any later version.
++
++    Flycast is distributed in the hope that it will be useful,
++    but WITHOUT ANY WARRANTY; without even the implied warranty of
++    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++    GNU General Public License for more details.
++
++    You should have received a copy of the GNU General Public License
++    along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
++*/
++/*
++	Skips guest busy-wait loops.
++
++	Games often wait for the next frame by polling a variable in main memory that is changed by an interrupt handler,
++	generally with a timeout counter that is also in memory. As nothing but a scheduled event can change the memory,
++	the machine state after each iteration is known until the next event, so there is no need to run them.
++
++	When a block address keeps showing up at the end of time slices, one iteration is simulated from there on a copy
++	of the registers. The loop is idle if:
++	- it only does integer operations and only accesses main memory
++	- all the registers and memory it reads before writing them are the same after the iteration, except at most
++	  one word in memory that is incremented or decremented by a constant and otherwise only compared to zero.
++	The state after n iterations is then computed directly, and the time they take is added to the clock.
++	The result is the same as if the loop had been executed.
++*/
++#include "idle_loop.h"
++#include "blockmanager.h"
++#include "ngen.h"
++#include "hw/sh4/sh4_if.h"
++#include "hw/sh4/sh4_interpreter.h"
++#include "hw/sh4/sh4_interrupts.h"
++#include "hw/sh4/sh4_mem.h"
++#include "hw/sh4/sh4_sched.h"
++#include "hw/sh4/modules/mmu.h"
++
++
++#include <algorithm>
++#include <array>
++#include <cstdlib>
++
++namespace
++{
++
++struct Candidate
++{
++	u32 pc;
++	u32 hits;		// number of time slices that ended here since the last attempt
++	u32 threshold;	// number of hits needed for the next attempt
++	u32 path;		// hash of the blocks of the last idle iteration
++	u32 cycles;		// and its duration
++};
++std::array<Candidate, 64> candidates;
++
++constexpr u32 MIN_THRESHOLD = 4;
++constexpr u32 MAX_THRESHOLD = 8192;
++// Longest iteration in cycles. Must be small compared to the time between interrupts.
++constexpr u32 MAX_CYCLES = 1000;
++
++class Simulator
++{
++	static constexpr int NONE = -1;
++	enum { R0, PR = 16, GBR, T, REG_COUNT };
++
++	struct Word
++	{
++		u32 addr;		// main memory offset
++		u32 org;		// original value if read first
++		u32 value;
++		bool read;		// read before being written
++		bool consumed;	// original value used by something else than the counter ops
++		bool written;
++	};
++
++	u32 reg[REG_COUNT];
++	u32 start[REG_COUNT];
++	s8 origin[REG_COUNT];	// index of the word this value was loaded from (or counted from), or NONE
++	bool writtenReg[REG_COUNT] {};
++	bool liveIn[REG_COUNT] {};
++	std::array<Word, 24> words;
++	int wordCount = 0;
++	bool failed = false;
++	int counter = NONE;
++	u32 counterDelta = 0;
++
++	u32 raw(int i)
++	{
++		if (!writtenReg[i])
++			liveIn[i] = true;
++		return reg[i];
++	}
++	// General use of a register
++	u32 rd(int i)
++	{
++		u32 v = raw(i);
++		if (origin[i] != NONE)
++			words[origin[i]].consumed = true;
++		return v;
++	}
++	void wr(int i, u32 v, int from = NONE)
++	{
++		reg[i] = v;
++		origin[i] = from;
++		writtenReg[i] = true;
++	}
++
++	Word *getWord(u32 addr, bool load)
++	{
++		if ((addr & 0x1c000000) != 0x0c000000 || addr >= 0xe0000000) {
++			failed = true;
++			return nullptr;
++		}
++		addr &= RAM_MASK & ~3;
++		for (int i = 0; i < wordCount; i++)
++			if (words[i].addr == addr)
++				return &words[i];
++		if (wordCount == (int)words.size()) {
++			failed = true;
++			return nullptr;
++		}
++		Word& w = words[wordCount++];
++		w = {};
++		w.addr = addr;
++		if (load)
++		{
++			w.org = w.value = *(u32 *)&mem_b[addr];
++			w.read = true;
++		}
++		return &w;
++	}
++
++	void load32(int r, u32 addr)
++	{
++		if (addr & 3) {
++			failed = true;
++			return;
++		}
++		Word *w = getWord(addr, true);
++		if (w != nullptr)
++			wr(r, w->value, w->read ? w - &words[0] : NONE);
++	}
++	u32 loadSmall(u32 addr, int size)
++	{
++		if (addr & (size - 1)) {
++			failed = true;
++			return 0;
++		}
++		Word *w = getWord(addr, true);
++		if (w == nullptr)
++			return 0;
++		w->consumed = true;
++		const u32 v = w->value >> ((addr & 3) * 8);
++		return size == 1 ? (u32)(s32)(s8)v : (u32)(s32)(s16)v;
++	}
++	void store32(u32 addr, int r)
++	{
++		if (addr & 3) {
++			failed = true;
++			return;
++		}
++		const u32 v = raw(r);
++		Word *w = getWord(addr, false);
++		if (w == nullptr)
++			return;
++		const int index = w - &words[0];
++		if (origin[r] != NONE && origin[r] != index)
++			words[origin[r]].consumed = true;
++		if (w->read && v != w->org)
++		{
++			// Only allowed for the counter
++			if (origin[r] != index || (counter != NONE && counter != index)) {
++				failed = true;
++				return;
++			}
++			counter = index;
++		}
++		w->value = v;
++		w->written = true;
++	}
++	void storeSmall(u32 addr, u32 v, int size)
++	{
++		if (addr & (size - 1)) {
++			failed = true;
++			return;
++		}
++		Word *w = getWord(addr, true);
++		if (w == nullptr)
++			return;
++		w->consumed = true;
++		const u32 shift = (addr & 3) * 8;
++		const u32 mask = (size == 1 ? 0xffu : 0xffffu) << shift;
++		v = (w->value & ~mask) | ((v << shift) & mask);
++		if (w->read && v != w->org)
++			failed = true;
++		w->value = v;
++		w->written = true;
++	}
++	void compareZero(int r, bool result)
++	{
++		// Allowed for the counter, see maxIterations()
++		wr(T, result);
++	}
++
++	// Executes a non-branching instruction
++	void execute(u16 op, u32 pc);
++
++public:
++	Simulator()
++	{
++		std::copy(std::begin(Sh4cntx.r), std::end(Sh4cntx.r), reg);
++		reg[PR] = Sh4cntx.pr;
++		reg[GBR] = Sh4cntx.gbr;
++		reg[T] = Sh4cntx.sr.T;
++		std::copy(std::begin(reg), std::end(reg), start);
++		std::fill(std::begin(origin), std::end(origin), (s8)NONE);
++	}
++
++	bool run(u32 startPc, Candidate& candidate);
++	void skip(u32 count);
++	u32 maxIterations() const;
++	bool again();
++};
++
++void Simulator::execute(u16 op, u32 pc)
++{
++	const int n = (op >> 8) & 15;
++	const int m = (op >> 4) & 15;
++	const u32 imm8 = op & 0xff;
++	const u32 simm8 = (u32)(s32)(s8)op;
++	const u32 disp4 = op & 15;
++
++	switch (op >> 12)
++	{
++	case 0x0:
++		switch (op & 0xf)
++		{
++		case 0x4: storeSmall(rd(n) + rd(0), rd(m), 1); return;
++		case 0x5: storeSmall(rd(n) + rd(0), rd(m), 2); return;
++		case 0x6: store32(rd(n) + rd(0), m); return;
++		case 0xc: wr(n, loadSmall(rd(m) + rd(0), 1)); return;
++		case 0xd: wr(n, loadSmall(rd(m) + rd(0), 2)); return;
++		case 0xe: load32(n, rd(m) + rd(0)); return;
++		}
++		if (op == 0x0009)		// nop
++			return;
++		if (op == 0x0008) {		// clrt
++			wr(T, 0);
++			return;
++		}
++		if (op == 0x0018) {		// sett
++			wr(T, 1);
++			return;
++		}
++		if ((op & 0xff) == 0x29) {	// movt
++			wr(n, rd(T));
++			return;
++		}
++		if ((op & 0xff) == 0x2a) {	// sts pr
++			wr(n, rd(PR));
++			return;
++		}
++		break;
++
++	case 0x1:
++		store32(rd(n) + disp4 * 4, m);
++		return;
++
++	case 0x2:
++		switch (op & 0xf)
++		{
++		case 0x0: storeSmall(rd(n), rd(m), 1); return;
++		case 0x1: storeSmall(rd(n), rd(m), 2); return;
++		case 0x2: store32(rd(n), m); return;
++		case 0x6:
++			{
++				const u32 addr = rd(n) - 4;
++				store32(addr, m);
++				wr(n, addr);
++				return;
++			}
++		case 0x8:
++			if (n == m)
++				compareZero(n, raw(n) == 0);
++			else
++				wr(T, (rd(n) & rd(m)) == 0);
++			return;
++		case 0x9: wr(n, rd(n) & rd(m)); return;
++		case 0xa: wr(n, rd(n) ^ rd(m)); return;
++		case 0xb: wr(n, rd(n) | rd(m)); return;
++		}
++		break;
++
++	case 0x3:
++		switch (op & 0xf)
++		{
++		case 0x0: wr(T, rd(n) == rd(m)); return;
++		case 0x2: wr(T, rd(n) >= rd(m)); return;
++		case 0x3: wr(T, (s32)rd(n) >= (s32)rd(m)); return;
++		case 0x6: wr(T, rd(n) > rd(m)); return;
++		case 0x7: wr(T, (s32)rd(n) > (s32)rd(m)); return;
++		case 0x8: wr(n, rd(n) - rd(m)); return;
++		case 0xc: wr(n, rd(n) + rd(m)); return;
++		}
++		break;
++
++	case 0x4:
++		switch (op & 0xff)
++		{
++		case 0x00:
++		case 0x20: { const u32 v = rd(n); wr(T, v >> 31); wr(n, v << 1); return; }
++		case 0x01: { const u32 v = rd(n); wr(T, v & 1); wr(n, v >> 1); return; }
++		case 0x21: { const u32 v = rd(n); wr(T, v & 1); wr(n, (s32)v >> 1); return; }
++		case 0x08: wr(n, rd(n) << 2); return;
++		case 0x18: wr(n, rd(n) << 8); return;
++		case 0x28: wr(n, rd(n) << 16); return;
++		case 0x09: wr(n, rd(n) >> 2); return;
++		case 0x19: wr(n, rd(n) >> 8); return;
++		case 0x29: wr(n, rd(n) >> 16); return;
++		case 0x11: compareZero(n, (s32)raw(n) >= 0); return;
++		case 0x15: compareZero(n, (s32)raw(n) > 0); return;
++		case 0x22:	// sts.l pr, @-rn
++			{
++				const u32 addr = rd(n) - 4;
++				store32(addr, PR);
++				wr(n, addr);
++				return;
++			}
++		case 0x26:	// lds.l @rn+, pr
++			{
++				const u32 addr = rd(n);
++				load32(PR, addr);
++				wr(n, addr + 4);
++				return;
++			}
++		case 0x2a: wr(PR, rd(n)); return;
++		}
++		break;
++
++	case 0x5:
++		load32(n, rd(m) + disp4 * 4);
++		return;
++
++	case 0x6:
++		switch (op & 0xf)
++		{
++		case 0x0: wr(n, loadSmall(rd(m), 1)); return;
++		case 0x1: wr(n, loadSmall(rd(m), 2)); return;
++		case 0x2: load32(n, rd(m)); return;
++		case 0x3: { const u32 v = raw(m); wr(n, v, origin[m]); return; }
++		case 0x6:
++			{
++				const u32 addr = rd(m);
++				if (n != m)
++					wr(m, addr + 4);
++				load32(n, addr);
++				return;
++			}
++		case 0x7: wr(n, ~rd(m)); return;
++		case 0xb: wr(n, -rd(m)); return;
++		case 0xc: wr(n, (u8)rd(m)); return;
++		case 0xd: wr(n, (u16)rd(m)); return;
++		case 0xe: wr(n, (u32)(s32)(s8)rd(m)); return;
++		case 0xf: wr(n, (u32)(s32)(s16)rd(m)); return;
++		}
++		break;
++
++	case 0x7:
++		{
++			const u32 v = raw(n) + simm8;
++			wr(n, v, origin[n]);
++			return;
++		}
++
++	case 0x8:
++		switch (n)
++		{
++		case 0x0: storeSmall(rd(m) + disp4, rd(0), 1); return;
++		case 0x1: storeSmall(rd(m) + disp4 * 2, rd(0), 2); return;
++		case 0x4: wr(0, loadSmall(rd(m) + disp4, 1)); return;
++		case 0x5: wr(0, loadSmall(rd(m) + disp4 * 2, 2)); return;
++		case 0x8: wr(T, rd(0) == simm8); return;
++		}
++		break;
++
++	case 0x9:
++		wr(n, loadSmall(pc + 4 + imm8 * 2, 2));
++		return;
++
++	case 0xc:
++		switch (n)
++		{
++		case 0x2: store32(rd(GBR) + imm8 * 4, 0); return;
++		case 0x4: wr(0, loadSmall(rd(GBR) + imm8, 1)); return;
++		case 0x5: wr(0, loadSmall(rd(GBR) + imm8 * 2, 2)); return;
++		case 0x6: load32(0, rd(GBR) + imm8 * 4); return;
++		case 0x7: wr(0, (pc & ~3) + 4 + imm8 * 4); return;
++		case 0x8: wr(T, (rd(0) & imm8) == 0); return;
++		case 0x9: wr(0, rd(0) & imm8); return;
++		case 0xa: wr(0, rd(0) ^ imm8); return;
++		case 0xb: wr(0, rd(0) | imm8); return;
++		}
++		break;
++
++	case 0xd:
++		load32(n, (pc & ~3) + 4 + imm8 * 4);
++		return;
++
++	case 0xe:
++		wr(n, simm8);
++		return;
++	}
++	failed = true;
++}
++
++bool Simulator::run(u32 startPc, Candidate& candidate)
++{
++	std::array<u32, 32> blocks;
++	u32 blockCount = 0;
++	u32 path = 0;
++	u32 pc = startPc;
++	u32 blockEnd = 0;
++
++	for (int ops = 0; ops < 256; ops++)
++	{
++		if (pc == blockEnd || blockEnd == 0)
++		{
++			if (blockCount != 0 && pc == startPc)
++				break;
++			if (blockCount == blocks.size())
++				return false;
++			blocks[blockCount++] = pc;
++			path = path * 31 + pc;
++			blockEnd = ~0;
++		}
++		if ((pc & 0x1c000001) != 0x0c000000 || pc >= 0xe0000000)
++			return false;
++		const u16 op = *(u16 *)&mem_b[pc & RAM_MASK];
++		const int n = (op >> 8) & 15;
++		bool branch = true;
++		bool taken = true;
++		bool delay = true;
++		u32 target = 0;
++
++		if ((op & 0xf900) == 0x8900)
++		{
++			// bt, bf, bt/s, bf/s
++			const bool t = rd(T) != 0;
++			taken = t == ((op & 0x0200) == 0);
++			delay = (op & 0x0400) != 0;
++			target = pc + 4 + (s32)(s8)op * 2;
++		}
++		else if ((op & 0xe000) == 0xa000)
++		{
++			// bra, bsr
++			target = pc + 4 + ((s32)((u32)op << 20) >> 19);
++			if (op & 0x1000)
++				wr(PR, pc + 4);
++		}
++		else if ((op & 0xf0df) == 0x400b)
++		{
++			// jsr, jmp
++			target = rd(n);
++			if ((op & 0x0020) == 0)
++				wr(PR, pc + 4);
++		}
++		else if (op == 0x000b)
++			target = rd(PR);
++		else
++		{
++			branch = false;
++			execute(op, pc);
++			pc += 2;
++		}
++		if (branch)
++		{
++			if (delay)
++			{
++				const u16 slot = *(u16 *)&mem_b[(pc + 2) & RAM_MASK];
++				execute(slot, pc + 2);
++			}
++			pc = taken ? target : pc + (delay ? 4 : 2);
++			blockEnd = pc;
++		}
++		if (failed)
++			return false;
++	}
++	if (blockCount == 0 || pc != startPc)
++		return false;
++
++	// Is everything the loop depends on still the same?
++	for (int i = 0; i < REG_COUNT; i++)
++		if (liveIn[i] && (reg[i] != start[i] || (counter != NONE && origin[i] == counter)))
++			return false;
++	if (counter != NONE && words[counter].consumed)
++		return false;
++
++	if (counter != NONE)
++		counterDelta = words[counter].value - words[counter].org;
++
++	if (candidate.cycles == 0 || candidate.path != path)
++	{
++		// Blocks may be split because of their size so follow them until the next known one
++		u32 cycles = 0;
++		for (u32 i = 0; i < blockCount; i++)
++		{
++			u32 addr = blocks[i];
++			while (true)
++			{
++				RuntimeBlockInfoPtr block = bm_GetBlock(addr);
++				if (block == nullptr)
++					return false;
++				cycles += block->guest_cycles;
++				if (block->BlockType != BET_StaticJump || block->BranchBlock != addr + block->sh4_code_size
++						|| block->BranchBlock == blocks[(i + 1) % blockCount])
++					break;
++				addr = block->BranchBlock;
++			}
++		}
++		if (cycles == 0 || cycles > MAX_CYCLES)
++			return false;
++		candidate.path = path;
++		candidate.cycles = cycles;
++	}
++	return true;
++}
++
++u32 Simulator::maxIterations() const
++{
++	if (counter == NONE || counterDelta == 0)
++		return ~0;
++	// Keep the counter well away from zero in both directions
++	const s64 value = (s32)words[counter].org;
++	const s64 delta = (s32)counterDelta;
++	const s64 margin = std::abs(delta) * 2 + 256;
++	s64 room;
++	if ((value > 0) != (delta > 0))
++		room = std::abs(value);
++	else
++		room = 0x7fffffffll - std::abs(value);
++	return room <= margin ? 0 : (u32)((room - margin) / std::abs(delta));
++}
++
++// Set the state after this number of iterations
++void Simulator::skip(u32 count)
++{
++	u32 more = 0;
++	if (counter != NONE)
++	{
++		more = counterDelta * (count - 1);
++		words[counter].value += more;
++	}
++	for (int i = 0; i < wordCount; i++)
++		if (words[i].written && *(u32 *)&mem_b[words[i].addr] != words[i].value)
++			WriteMem32(0x8c000000 + words[i].addr, words[i].value);
++	for (int i = 0; i < REG_COUNT; i++)
++	{
++		if (!writtenReg[i])
++			continue;
++		if (counter != NONE && origin[i] == counter)
++			reg[i] += more;
++		if (i < 16)
++			Sh4cntx.r[i] = reg[i];
++	}
++	Sh4cntx.pr = reg[PR];
++	Sh4cntx.sr.T = reg[T];
++}
++
++// Prepare for more iterations if the memory still has what the last one has left
++bool Simulator::again()
++{
++	for (int i = 0; i < wordCount; i++)
++		if (words[i].read && *(u32 *)&mem_b[words[i].addr] != words[i].value)
++			return false;
++	if (counter != NONE)
++	{
++		const u32 delta = counterDelta;
++		words[counter].org = words[counter].value;
++		words[counter].value += delta;
++		for (int i = 0; i < REG_COUNT; i++)
++			if (writtenReg[i] && origin[i] == counter)
++				reg[i] += delta;
++	}
++	return true;
++}
++
++}
++
++static u32 idle_slices = 0;
++
++void idle_loop_reset()
++{
++	candidates.fill({});
++	idle_slices = 0;
++}
++
++extern "C" __attribute__((used)) u32 DYNACALL UpdateSystem_SkipIdle_ARM(void* block_code)
++{
++	if (UpdateSystem())
++	{
++		RuntimeBlockInfoPtr rbi = bm_GetBlock2(block_code);
++		if (!rbi)
++			return 0;
++		return rdv_DoInterrupts_pc(rbi->vaddr);
++	}
++
++	if (!Sh4cntx.CpuRunning)
++	{
++		RuntimeBlockInfoPtr rbi = bm_GetBlock2(block_code);
++		if (!rbi)
++			return 0;
++		Sh4cntx.pc = rbi->vaddr;
++		return rbi->vaddr;
++	}
++
++	// Sampling every 4th time slice is enough to find idle loops cheaply.
++	if ((++idle_slices & 3) != 0)
++		return 0;
++#ifndef NO_MMU
++	if (mmu_enabled())
++		return 0;
++#endif
++	RuntimeBlockInfoPtr rbi = bm_GetBlock2(block_code);
++	if (!rbi)
++		return 0;
++
++	const u32 pc = rbi->vaddr;
++	if ((pc & 0x1c000001) != 0x0c000000 || pc >= 0xe0000000)
++		return 0;
++
++	Candidate& candidate = candidates[(pc >> 1) % candidates.size()];
++	if (candidate.pc != pc)
++	{
++		if (candidate.hits > 1) {
++			candidate.hits /= 2;
++			return 0;
++		}
++		candidate = {};
++		candidate.pc = pc;
++		candidate.threshold = MIN_THRESHOLD;
++	}
++	if (++candidate.hits < candidate.threshold)
++		return 0;
++	candidate.hits = 0;
++
++	bool skipped = false;
++	while (Sh4cntx.CpuRunning)
++	{
++		Simulator simulator;
++		if (!simulator.run(pc, candidate))
++		{
++			if (!skipped)
++			{
++				candidate.threshold = std::min(candidate.threshold * 2, MAX_THRESHOLD);
++				return 0;
++			}
++			Sh4cntx.pc = pc;
++			return pc;
++		}
++		candidate.threshold = 1;
++		do {
++			if (Sh4cntx.sh4_sched_next < 0)
++			{
++				if (!skipped)
++					return 0;
++				Sh4cntx.pc = pc;
++				return pc;
++			}
++			const u32 count = std::min((u32)Sh4cntx.sh4_sched_next / candidate.cycles + 1, simulator.maxIterations());
++			if (count == 0)
++			{
++				if (!skipped)
++					return 0;
++				Sh4cntx.pc = pc;
++				return pc;
++			}
++			simulator.skip(count);
++			skipped = true;
++			Sh4cntx.sh4_sched_next -= (s32)(count * candidate.cycles);
++			if (Sh4cntx.sh4_sched_next < 0)
++				sh4_sched_tick(std::max<int>(candidate.cycles, SH4_TIMESLICE));
++			if (Sh4cntx.interrupt_pend)
++			{
++				Sh4cntx.pc = pc;
++				if (UpdateINTC())
++					return Sh4cntx.pc;
++			}
++		} while (Sh4cntx.CpuRunning && simulator.again());
++	}
++	Sh4cntx.pc = pc;
++	return pc;
++}

@@ -1,0 +1,120 @@
+diff --git a/core/rend/gles/gles.cpp b/core/rend/gles/gles.cpp
+index 003600d..5e0cee5 100644
+--- a/core/rend/gles/gles.cpp
++++ b/core/rend/gles/gles.cpp
+@@ -468,6 +468,38 @@ void findGLVersion()
+ 			gl.single_channel_format = GL_ALPHA;
+ 		}
+ 	}
++	gl.discard_framebuffer = false;
++#ifdef HAVE_OPENGLES2
++	if (gl.is_gles && gl.gl_major == 2)
++	{
++		const char *exts = (const char *)glGetString(GL_EXTENSIONS);
++		bool has_ext = false;
++		if (exts != NULL)
++		{
++			const char *match = exts;
++			const size_t name_len = sizeof("GL_EXT_discard_framebuffer") - 1;
++			while ((match = strstr(match, "GL_EXT_discard_framebuffer")) != NULL)
++			{
++				bool start_ok = (match == exts || match[-1] == ' ');
++				char after = match[name_len];
++				bool end_ok = (after == '\0' || after == ' ');
++				if (start_ok && end_ok)
++				{
++					has_ext = true;
++					break;
++				}
++				match += name_len;
++			}
++		}
++		if (has_ext && hw_render.get_proc_address != NULL)
++		{
++			extern void (*pfn_glDiscardFramebufferEXT)(GLenum target, GLsizei numAttachments, const GLenum *attachments);
++			pfn_glDiscardFramebufferEXT = (void (*)(GLenum, GLsizei, const GLenum *))hw_render.get_proc_address("glDiscardFramebufferEXT");
++			gl.discard_framebuffer = (pfn_glDiscardFramebufferEXT != NULL);
++		}
++	}
++	NOTICE_LOG(RENDERER, "GL_EXT_discard_framebuffer: %s", gl.discard_framebuffer ? "enabled" : "unavailable");
++#endif
+ 	gl.max_anisotropy = 1.f;
+ #ifndef HAVE_OPENGLES2
+ 	if (gl.gl_major >= 3)
+@@ -784,6 +816,35 @@ void UpdatePaletteTexture(GLenum texture_slot)
+ void DrawVmuTexture(u8 vmu_screen_number);
+ void DrawGunCrosshair(u8 port);
+ 
++#ifndef GL_DEPTH_EXT
++#define GL_DEPTH_EXT 0x1801
++#endif
++#ifndef GL_STENCIL_EXT
++#define GL_STENCIL_EXT 0x1802
++#endif
++
++void (*pfn_glDiscardFramebufferEXT)(GLenum target, GLsizei numAttachments, const GLenum *attachments) = NULL;
++
++void gl_discard_depth_stencil(bool is_default_fbo)
++{
++#ifdef HAVE_OPENGLES2
++	if (!gl.discard_framebuffer || pfn_glDiscardFramebufferEXT == NULL)
++		return;
++	if (is_default_fbo)
++	{
++		static const GLenum attachments[2] = { GL_DEPTH_EXT, GL_STENCIL_EXT };
++		pfn_glDiscardFramebufferEXT(GL_FRAMEBUFFER, 2, attachments);
++	}
++	else
++	{
++		static const GLenum attachments[2] = { GL_DEPTH_ATTACHMENT, GL_STENCIL_ATTACHMENT };
++		pfn_glDiscardFramebufferEXT(GL_FRAMEBUFFER, 2, attachments);
++	}
++#else
++	(void)is_default_fbo;
++#endif
++}
++
+ void vertex_buffer_unmap(void)
+ {
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+@@ -1045,6 +1106,7 @@ static bool RenderFrame(void)
+ 		}
+ 
+ 		DrawStrips();
++		gl_discard_depth_stencil(!is_rtt && !settings.rend.PowerVR2Filter && hw_render.get_current_framebuffer() == 0);
+ 		if (settings.rend.PowerVR2Filter && !is_rtt)
+ 			postProcessor.Render(hw_render.get_current_framebuffer());
+ 	}
+diff --git a/core/rend/gles/gles.h b/core/rend/gles/gles.h
+index 23ff71a..817cb15 100644
+--- a/core/rend/gles/gles.h
++++ b/core/rend/gles/gles.h
+@@ -113,6 +113,7 @@ struct gl_ctx
+ 	GLuint single_channel_format;
+ 	GLenum index_type;
+ 	bool stencil_present;
++	bool discard_framebuffer;
+ 	f32 max_anisotropy;
+ 
+ 	size_t get_index_size() { return index_type == GL_UNSIGNED_INT ? sizeof(u32) : sizeof(u16); }
+@@ -162,6 +163,7 @@ GLuint gl_CompileShader(const char* shader, GLuint type);
+ GLuint gl_CompileAndLink(const char* VertexShader, const char* FragmentShader);
+ bool CompilePipelineShader(PipelineShader* s);
+ void vertex_buffer_unmap();
++void gl_discard_depth_stencil(bool is_default_fbo);
+ 
+ extern GLuint vmuTextureId[4];
+ extern GLuint lightgunTextureId[4];
+diff --git a/core/rend/gles/gltex.cpp b/core/rend/gles/gltex.cpp
+index 489a09d..34b7122 100644
+--- a/core/rend/gles/gltex.cpp
++++ b/core/rend/gles/gltex.cpp
+@@ -354,7 +354,7 @@ void ReadRTTBuffer() {
+     }
+     gl.rtt.tex = 0;
+ 
+-	if (gl.rtt.fbo) { glDeleteFramebuffers(1,&gl.rtt.fbo); gl.rtt.fbo = 0; }
++	if (gl.rtt.fbo) { gl_discard_depth_stencil(false); glDeleteFramebuffers(1,&gl.rtt.fbo); gl.rtt.fbo = 0; }
+ 	if (gl.rtt.depthb) { glDeleteRenderbuffers(1,&gl.rtt.depthb); gl.rtt.depthb = 0; }
+ 
+    glBindFramebuffer(RARCH_GL_FRAMEBUFFER, hw_render.get_current_framebuffer());

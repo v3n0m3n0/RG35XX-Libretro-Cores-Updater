@@ -1,0 +1,175 @@
+diff --git a/core/rend/sorter.cpp b/core/rend/sorter.cpp
+index e00f42c..1dce500 100644
+--- a/core/rend/sorter.cpp
++++ b/core/rend/sorter.cpp
+@@ -15,6 +15,8 @@
+ 	 along with reicast.  If not, see <https://www.gnu.org/licenses/>.
+  */
+ #include <algorithm>
++#include <cmath>
++#include <cstring>
+ #include "sorter.h"
+ 
+ struct IndexTrig
+@@ -195,6 +197,139 @@ static bool PP_EQ(const PolyParam *pp0, const PolyParam *pp1)
+ 			&& pp0->tcw.full == pp1->tcw.full && pp0->tsp.full == pp1->tsp.full && pp0->tileclip == pp1->tileclip;
+ }
+ 
++// Ported from pocket-foundation/flycast DrawGrouper (dec4b69):
++// Batches non-overlapping translucent triangles with identical PolyParam state
++// while strictly preserving per-pixel Z-order on a 64x48 (10x10 px) screen grid.
++class DrawGrouper
++{
++public:
++	static const int COLS = 64;
++	static const int ROWS = 48;
++
++	struct Area
++	{
++		int x0, y0, x1, y1;
++		Area() : x0(0), y0(0), x1(COLS - 1), y1(ROWS - 1) {}
++	};
++
++	void begin(const PolyParam *polys, int count, size_t items)
++	{
++		same.resize(count);
++		next.resize(count);
++		lastDraw.assign(count, -1);
++		drawOf.clear();
++		drawOf.reserve(items);
++		drawStart.clear();
++		memset(top, -1, sizeof(top));
++		int buckets[256];
++		memset(buckets, -1, sizeof(buckets));
++		for (int i = 0; i < count; i++)
++		{
++			if (i > 0 && PP_EQ(&polys[i], &polys[same[i - 1]])) {
++				same[i] = same[i - 1];
++				continue;
++			}
++			u32 h = polys[i].tcw.full * 0x9E3779B1u ^ polys[i].tsp.full * 0x85EBCA77u;
++			int& bucket = buckets[((h ^ (h >> 16)) >> 8) & 0xff];
++			int j = bucket;
++			while (j != -1 && !PP_EQ(&polys[i], &polys[j]))
++				j = next[j];
++			if (j == -1) {
++				next[i] = bucket;
++				bucket = i;
++				j = i;
++			}
++			same[i] = j;
++		}
++	}
++
++	int stateOf(int poly) const { return same[poly]; }
++
++	void add(int poly, const Area& a)
++	{
++		int below = -1;
++		for (int y = a.y0; y <= a.y1; y++)
++			for (int x = a.x0; x <= a.x1; x++)
++				below = std::max(below, top[y][x]);
++		int& last = lastDraw[same[poly]];
++		if (last < 0 || last < below)
++		{
++			last = (int)drawStart.size();
++			drawStart.push_back(0);
++		}
++		for (int y = a.y0; y <= a.y1; y++)
++			for (int x = a.x0; x <= a.x1; x++)
++				top[y][x] = last;
++		drawOf.push_back((u32)last);
++		drawStart[last]++;
++	}
++
++	template<typename T>
++	void reorder(const T *in, T *out)
++	{
++		u32 pos = 0;
++		for (size_t i = 0; i < drawStart.size(); i++)
++		{
++			u32 n = drawStart[i];
++			drawStart[i] = pos;
++			pos += n;
++		}
++		for (size_t i = 0; i < drawOf.size(); i++)
++			out[drawStart[drawOf[i]]++] = in[i];
++	}
++
++	static int column(float x) { return cell(x, COLS); }
++	static int row(float y) { return cell(y, ROWS); }
++
++private:
++	static int cell(float v, int max)
++	{
++		if (!(v > 0.f))
++			return 0;
++		float scaled = v * 0.1f;
++		float limit = (float)(max - 1);
++		return scaled >= limit ? (max - 1) : (int)scaled;
++	}
++
++	std::vector<int> same;
++	std::vector<int> next;
++	std::vector<int> lastDraw;
++	std::vector<u32> drawOf;
++	std::vector<u32> drawStart;
++	int top[ROWS][COLS];
++};
++
++static DrawGrouper grouper;
++
++static void groupTriangles(const Vertex *vtx_base, const PolyParam *polys, int count, std::vector<IndexTrig>& triangles)
++{
++	if (triangles.empty() || count <= 0)
++		return;
++	grouper.begin(polys, count, triangles.size());
++	for (size_t i = 0; i < triangles.size(); i++)
++	{
++		IndexTrig& t = triangles[i];
++		DrawGrouper::Area area;
++		const Vertex& a = vtx_base[t.id[0]];
++		const Vertex& b = vtx_base[t.id[1]];
++		const Vertex& c = vtx_base[t.id[2]];
++		if (std::isfinite(a.x) && std::isfinite(b.x) && std::isfinite(c.x)
++			&& std::isfinite(a.y) && std::isfinite(b.y) && std::isfinite(c.y))
++		{
++			area.x0 = DrawGrouper::column(std::min(std::min(a.x, b.x), c.x));
++			area.x1 = DrawGrouper::column(std::max(std::max(a.x, b.x), c.x));
++			area.y0 = DrawGrouper::row(std::min(std::min(a.y, b.y), c.y));
++			area.y1 = DrawGrouper::row(std::max(std::max(a.y, b.y), c.y));
++		}
++		t.pid = (u16)grouper.stateOf(t.pid);
++		grouper.add(t.pid, area);
++	}
++	static std::vector<IndexTrig> ordered;
++	ordered.resize(triangles.size());
++	grouper.reorder(&triangles[0], &ordered[0]);
++	std::swap(ordered, triangles);
++}
++
+ static void fill_id(u32 *d, const Vertex *v0, const Vertex *v1, const Vertex *v2,  const Vertex *vb)
+ {	
+ 	d[0] = (u32)(v0 - vb);
+@@ -365,20 +500,7 @@ void GenSorted(int first, int count, std::vector<SortTrigDrawParam>& pidx_sort,
+ #if 1
+ 	std::stable_sort(lst.begin(),lst.end());
+ 
+-	//Merge pids/draw cmds if two different pids are actually equal
+-	if (true)
+-	{
+-		for (u32 k=1;k<aused;k++)
+-		{
+-			if (lst[k].pid!=lst[k-1].pid)
+-			{
+-				if (PP_EQ(&pp_base[lst[k].pid],&pp_base[lst[k-1].pid]))
+-				{
+-					lst[k].pid=lst[k-1].pid;
+-				}
+-			}
+-		}
+-	}
++	groupTriangles(vtx_base, pp_base, count, lst);
+ #endif
+ 
+ 
